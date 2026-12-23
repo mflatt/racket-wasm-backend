@@ -13,7 +13,7 @@
  * failure (network error, sync XHR not allowed), or -(4 + body_len) when
  * the response wouldn't fit -- the caller can grow its buffer and retry.
  *
- * Registered with Sforeign_symbol via wasm_extras.inc, so it's reachable
+ * Registered with Sforeign_symbol via em-foreign.c, so it's reachable
  * from Racket via `(ffi/unsafe/vm)`'s `vm-eval` running a Chez
  * `foreign-procedure` form. See racket/collects/wasm/http.rkt for the
  * user-facing wrapper.

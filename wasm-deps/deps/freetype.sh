@@ -31,6 +31,7 @@ DEP_BUILD_ARGS=(
 # the cross-build cleanly.
 DEP_INSTALL_LIB=libfreetype.a
 DEP_LINK_FLAGS=(-lfreetype)
+DEP_FFI_LIBS=(libfreetype)
 DEP_SYMBOLS_MODE=scrape
 # FreeType's public API uses two prefixes: FT_ for the main API and
 # TT_ for the TrueType-specific subset. Pulled together so racket/draw

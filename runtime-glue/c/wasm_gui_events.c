@@ -34,13 +34,13 @@
  * is the same SAB discipline as the stdin ring; the difference is the
  * timed wait, which lets a single park serve both "page delivered an
  * event" and "a timer is due". See the wasm mred backend's queue.rkt
- * (wx/wasm/queue.rkt) and wasmfs-gui-events handling in shell-worker.js
+ * (wx/wasm/queue.rkt) and the ring setup in shell-worker.js
  * / ide.js.
  *
  * The C side never interprets records; it only reserves the storage in
  * shared linear memory and exposes its address/shape. The worker drains
  * records with `wasm_gui_events_poll` (registered as a foreign symbol
- * via wasm_extras.inc); the page writes them with a plain Int32Array
+ * via em-foreign.c); the page writes them with a plain Int32Array
  * over the same shared buffer. Like wasm_canvas.c this object is linked
  * into BOTH surfaces (node + browser); under node nothing ever writes
  * the ring, so the poll just returns 0.

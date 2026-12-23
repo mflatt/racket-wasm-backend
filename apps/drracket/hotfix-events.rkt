@@ -126,7 +126,7 @@
 ;; share.data.js in-place (update just the one entry + size + uuid), without
 ;; regenerating the whole loader JS.
 
-(define VPATH "/share/pkgs/gui-lib/mred/private/wx/wasm/compiled/queue_rkt.zo")
+(define VPATH "/racket/share/pkgs/gui-lib/mred/private/wx/wasm/compiled/queue_rkt.zo")
 
 (define (patch-share-data! data-path data-js-path)
   (cond

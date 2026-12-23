@@ -22,46 +22,29 @@
          "util.rkt")
 
 (provide write-data-package! share-preload-entries share-preload-files
-         pack-share-data pack-packages extend-data-package! data-package-file-bytes)
+         pack-packages extend-data-package! data-package-file-bytes)
 
 ;; --- the file list -------------------------------------------------------
 
-;; The preload set, as (mountpoint . source-path) pairs, mirroring stages.rkt's
-;; `pack-share-data`: the whole installed share/pkgs tree, the links file, and
-;; any in-tree /pkgs/<name> the links file points at (the `(up up #"pkgs" ...)`
-;; form -- in-tree source-bootstrap packages; copied-catalog packages use the
-;; `(#"pkgs" #"name")` form under /share/pkgs and are covered by the wholesale
-;; preload instead. Mirrors `links-pkgs-roots` in racket/src/cs/c/build.zuo
-;; (keep the two in sync). A source path that is a directory is walked; a file
-;; maps to the mountpoint directly.
-(define (links-pkgs-roots links-file)
-  (filter values
-    (for/list ([e (in-list (call-with-input-file links-file read))])
-      (define path (and (pair? e) (pair? (cdr e)) (cadr e)))
-      (and (list? path) (= (length path) 4)
-           (eq? (car path) 'up) (eq? (cadr path) 'up)
-           (equal? (caddr path) #"pkgs")
-           (bytes->string/utf-8 (cadddr path))))))
-
-(define (share-preload-entries #:clone [clone clone-dir])
-  (define share-pkgs (build-path clone "racket" "share" "pkgs"))
-  (define links (build-path clone "racket" "share" "links.rktd"))
-  (unless (directory-exists? share-pkgs)
-    (error 'pack-share-data-pure "no installed package tree at ~a" share-pkgs))
+;; The preload set for an installation's "share" directory, as (mountpoint .
+;; source-path) pairs: the whole package tree and the links file. A source path
+;; that is a directory is walked; a file maps to the mountpoint directly.
+(define (share-preload-entries #:share share-dir)
+  (define pkgs (build-path share-dir "pkgs"))
+  (define links (build-path share-dir "links.rktd"))
+  (unless (directory-exists? pkgs)
+    (error 'pack-packages "no installed package tree at ~a" pkgs))
   (append
-   (list (cons "/share/pkgs" share-pkgs))
-   (if (file-exists? links) (list (cons "/share/links.rktd" links)) '())
+   (list (cons (string-append runtime-share-vpath "/pkgs") pkgs))
    (if (file-exists? links)
-       (for/list ([name (in-list (links-pkgs-roots links))]
-                  #:when (directory-exists? (build-path clone "pkgs" name)))
-         (cons (string-append "/pkgs/" name) (build-path clone "pkgs" name)))
+       (list (cons (string-append runtime-share-vpath "/links.rktd") links))
        '())))
 
 ;; Expand the preload entries into a flat list of (virtual-path . real-path),
 ;; one per file -- exactly the set file_packager would pack. A directory entry
 ;; is walked recursively (its files mapped under the mountpoint); a file entry
 ;; maps to the mountpoint itself.
-(define (share-preload-files #:clone [clone clone-dir])
+(define (share-preload-files #:share share-dir)
   (append-map
    (lambda (e)
      (define mount (car e))
@@ -76,7 +59,7 @@
                                (string-join (map path->string (explode-path rel)) "/"))
                 p))]
        [else '()]))
-   (share-preload-entries #:clone clone)))
+   (share-preload-entries #:share share-dir)))
 
 ;; --- the data file + loader ----------------------------------------------
 
@@ -161,7 +144,7 @@
 
 ;; The bytes of one virtual-path file already packed in `existing-data`, located
 ;; via the `existing-js` manifest -- or #f if that vpath isn't present. Lets the
-;; consume path read the runtime's current `/share/links.rktd` out of `share.data`
+;; consume path read the runtime's current links.rktd out of `share.data`
 ;; so it can merge the new package's collection link.
 (define (data-package-file-bytes #:data existing-data #:js existing-js vpath)
   (define files (hash-ref (read-data-package-manifest existing-js) 'files))
@@ -396,17 +379,8 @@ Module['expectedDataFileDownloads']++;
 })();
 "))
 
-;; Pack the clone's installed package tree into `dest` (default the wasm out dir,
-;; next to racket-web.*, ready for collect-outputs), with no emsdk. This is the
-;; build's `pack-share-data` -- both the full build (after a cache-miss `make`)
-;; and the standalone `pack-pkgs` repack call it.
-(define (pack-share-data #:dest [dest (clone-wasm-out)] #:clone [clone clone-dir])
-  (write-data-package! #:files (share-preload-files #:clone clone) #:dest dest))
-
-;; `pack-packages`: the single, explicit producer of the `share.data` payload --
-;; pack the package cross-root (`cross-root`, a clone-shaped tree: cache entry or
-;; the live clone) into `dest`. No build step packs `share.data`; the orchestrator
-;; (build/stages.rkt `build-runtime`) and the `pack-pkgs` command call this. The
-;; binary-only variant (part 2) will hook in here.
-(define (pack-packages #:dest dest #:cross-root [cross-root clone-dir])
-  (pack-share-data #:dest dest #:clone cross-root))
+;; `pack-packages`: the single, explicit producer of a base `share.data` payload --
+;; packs an installation's "share" directory into `dest`, with no emsdk. The
+;; orchestrator (build/stages.rkt) and the `pack-pkgs` command call this.
+(define (pack-packages #:dest dest #:share [share-dir base-share-dir])
+  (write-data-package! #:files (share-preload-files #:share share-dir) #:dest dest))

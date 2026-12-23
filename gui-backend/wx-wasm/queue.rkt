@@ -35,7 +35,7 @@
          queue-event
          yield)
 
-;; Event type codes -- must match racket/src/cs/c/wasm_gui_events.c usage and
+;; Event type codes -- must match runtime-glue/c/wasm_gui_events.c usage and
 ;; the page producer in ide.js.
 (define EVT-MOUSE-DOWN 1)
 (define EVT-MOUSE-UP   2)

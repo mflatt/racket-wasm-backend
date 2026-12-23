@@ -206,18 +206,17 @@ Still a load-bearing stub in `stubs.rkt` (method surface only): `printer-dc%`.
 
 ## What is already wired into the build (Step 1 — done, built + verified)
 
-The runtime-level foundation is committed to the delta and is independent of
+The runtime-level foundation is in place and is independent of
 the backend's final shape:
 
-- **`overlay/racket/src/cs/c/wasm_gui_events.c`** — a SAB record-ring for
+- **`runtime-glue/c/wasm_gui_events.c`** — a SAB record-ring for
   page→worker GUI events (mirror of the stdin ring in `wasm_shell_io.c`).
   Fixed-width 6-int32 records; `wasm_gui_events_poll(out, max)` drains them
   (non-blocking). Linked into both surfaces as a common prim (node stub
   returns 0).
-- **`patches/.../build.zuo.patch`** — adds `wasm_gui_events` to
-  `wasm-prim-names` and exports `_gui_events_addr/_cap/_fields` in the browser
-  link's `EXPORTED_FUNCTIONS`.
-- **`overlay/.../wasm_extras.inc`** — registers `wasm_gui_events_poll` as a
+- **`build/em-build.rkt`** — lists `wasm_gui_events` in `common-glue` and exports
+  `_gui_events_addr/_cap/_fields` in the browser link.
+- **`runtime-glue/c/em-foreign.c`** — registers `wasm_gui_events_poll` as a
   foreign symbol (reachable from Racket via `vm-eval`/`foreign-procedure`).
 - **`runtime-glue/shell-worker.js`** — posts the ring's base/cap/fields to the
   page in the `ready` message (`guiEvents` field).

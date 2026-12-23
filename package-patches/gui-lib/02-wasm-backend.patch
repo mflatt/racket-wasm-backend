@@ -1249,7 +1249,7 @@ index 0000000..bbdf0c2
 +(define-foreign canvas-destroy
 +  (foreign-procedure "wasm_canvas_destroy" (int) int))
 +
-+;; Must match GUI_EVT_FIELDS in racket/src/cs/c/wasm_gui_events.c.
++;; Must match GUI_EVT_FIELDS in runtime-glue/c/wasm_gui_events.c.
 +(define GUI-EVT-FIELDS 6)
 +
 +;; Drain up to max-records GUI input-event records from the page->worker ring
@@ -2217,7 +2217,7 @@ index 0000000..eee917b
 +         queue-event
 +         yield)
 +
-+;; Event type codes -- must match racket/src/cs/c/wasm_gui_events.c usage and
++;; Event type codes -- must match runtime-glue/c/wasm_gui_events.c usage and
 +;; the page producer in ide.js.
 +(define EVT-MOUSE-DOWN 1)
 +(define EVT-MOUSE-UP   2)

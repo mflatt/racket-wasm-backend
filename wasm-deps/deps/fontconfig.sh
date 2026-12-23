@@ -25,6 +25,7 @@ DEP_BUILD_ARGS=(
 )
 DEP_INSTALL_LIB=libfontconfig.a
 DEP_LINK_FLAGS=(-lfontconfig)
+DEP_FFI_LIBS=(libfontconfig)
 DEP_SYMBOLS_MODE=scrape
 # Public symbols are Fc-prefixed (Fc.. is the official API; FcFoo) plus
 # a few Fc-config setters that are TBR rather than T.

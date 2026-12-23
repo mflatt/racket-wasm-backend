@@ -107,13 +107,13 @@
      (for ([p (in-list racket-licenses)])
        (copy-file* (build-path racket-src p) (build-path racket-out p)))])
 
-  ;; 4. Native deps: one subdir per `build-<name>-em` dir in racket/src.
-  (when (directory-exists? racket-src)
-    (for ([p (in-list (directory-list racket-src))])
+  ;; 4. Native deps: one subdir per `build-<name>-em` dir.
+  (when (directory-exists? deps-root)
+    (for ([p (in-list (directory-list deps-root))])
       (define m (regexp-match #rx"^build-(.+)-em$" (path->string p)))
       (when m
         (collect-dep-licenses (cadr m)
-                              (build-path racket-src p "src")
+                              (build-path deps-root p "src")
                               deps-out))))
 
   ;; 5. A browsable index: the umbrella notice + relative links to every file

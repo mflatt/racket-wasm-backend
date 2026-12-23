@@ -25,6 +25,7 @@ DEP_BUILD_ARGS=(
 )
 DEP_INSTALL_LIB=libjpeg.a
 DEP_LINK_FLAGS=(-ljpeg)
+DEP_FFI_LIBS=(libjpeg)
 DEP_SYMBOLS_MODE=scrape
 DEP_SYMBOLS_SCRAPE='llvm-nm --defined-only --extern-only lib/libjpeg.a 2>/dev/null \
   | awk "\$2 ~ /^[TBR]\$/ && (\$3 ~ /^jpeg_/ || \$3 ~ /^jinit_/) {print \$3}" \

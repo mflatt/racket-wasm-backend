@@ -263,7 +263,13 @@
     worker.postMessage({
       type: "init",
       argv: ["-e", "(putenv \"PLT_WASM_GUI\" \"1\")", "-t", "/tmp/main.rkt"],
-      files: { "/tmp/main.rkt": PROGRAM },
+      files: {
+        "/tmp/main.rkt": PROGRAM,
+        // DrRacket looks for a `racketcs` executable when it starts, and it's an
+        // error for that to be missing. This one only has to exist, since there
+        // are no subprocesses here.
+        "/racket/bin/racketcs": "placeholder\n",
+      },
     });
   }
 

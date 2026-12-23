@@ -5,48 +5,51 @@
 # artifacts the final emcc link consumes:
 #
 #   <out>/wasm_deps.inc            -- foreign-symbol registrations,
-#                                     included by wasm_extras.inc
-#   <out>/wasm_deps_uflags.txt     -- -Wl,-u,<sym> force-link flags
+#                                     included by the C file supplied to
+#                                     Racket's `--enable-emforeign`
+#                                     (runtime-glue/c/em-foreign.c)
 #   <out>/.wasm-deps-linkflags.txt -- the -L/-l flags, in final link
 #                                     order, one per line
 #
-# Each dep flows through deps/<name>.sh -- see deps.sh. rktio stays
-# special-cased: it lives in-tree and is built by the stock build's
-# setup-rktio (build.zuo), not here.
+# Each dep flows through deps/<name>.sh -- see deps.sh. rktio is not a dep:
+# it lives in the Racket tree and is built by Racket's own build.
 #
-# Driven by the stock build's `wasm-deps` zuo target (build.zuo). Usage:
+# Driven by the orchestrator (build/em-build.rkt), before Racket is
+# configured. Usage:
 #
-#   build-deps.sh --src <racket/src> --out <artifact-dir> [--deps "<list>"]
+#   build-deps.sh --root <build-root> --out <artifact-dir> [--deps "<list>"]
 #
 # --deps is a space-separated list of recipe names, plus the group alias
 # `draw` which expands to the full cairo/pango stack. libffi is always
-# built first (the Chez kernel's ffi.c needs its headers, and the rest
-# of the dep tree links against it). An empty/absent --deps builds libffi
-# only.
+# built first (Racket's configure needs its headers and library, and the
+# rest of the dep tree links against it). An empty/absent --deps builds
+# libffi only.
 #
-# Recipes build into <src>/build-<name>-em/install (a cache outside the
-# stock build dir, so `make clean` of build/ doesn't discard them).
+# Recipes build into <root>/build-<name>-em/install. The root is outside the
+# Racket clone, so the libraries survive a `sync` to a different commit.
+#
+# Must run with bash 3.2, which is what Mac OS provides.
 
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---- args ----------------------------------------------------------
-src=""
+root=""
 out=""
 deps_arg=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --src)  src="$2";  shift 2 ;;
+    --root) root="$2";  shift 2 ;;
     --out)  out="$2";  shift 2 ;;
     --deps) deps_arg="${2:-}"; shift 2 ;;
     *) echo "build-deps.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-[ -n "$src" ] || { echo "build-deps.sh: --src <racket/src> is required" >&2; exit 2; }
+[ -n "$root" ] || { echo "build-deps.sh: --root <build-root> is required" >&2; exit 2; }
 [ -n "$out" ] || { echo "build-deps.sh: --out <artifact-dir> is required" >&2; exit 2; }
-src="$(cd "$src" && pwd)"
-mkdir -p "$out"
+mkdir -p "$root" "$out"
+root="$(cd "$root" && pwd)"
 out="$(cd "$out" && pwd)"
 
 # ---- emsdk on PATH -------------------------------------------------
@@ -56,14 +59,11 @@ if [ -z "${EMSDK:-}" ] && [ -f "$HOME/emsdk/emsdk_env.sh" ]; then
 fi
 command -v emcc >/dev/null || { echo "emcc not on PATH; source emsdk_env.sh first" >&2; exit 1; }
 
-# emsdk_env.sh adds upstream/emscripten to PATH but not upstream/bin.
-# Recipes that scrape symbols (e.g. cairo.sh) want llvm-nm; expose it.
-emcc_path=$(command -v emcc)
-emsdk_upstream_bin="$(cd "$(dirname "$emcc_path")"/../bin 2>/dev/null && pwd)"
-[ -n "$emsdk_upstream_bin" ] && case ":$PATH:" in
-  *":$emsdk_upstream_bin:"*) ;;
-  *) export PATH="$emsdk_upstream_bin:$PATH" ;;
-esac
+# Recipes that scrape symbols (e.g. cairo.sh) want llvm-nm, which is not
+# in PATH for either emsdk or a package-manager installation of Emscripten.
+if ! command -v llvm-nm >/dev/null; then
+  export PATH="$PATH:$(em-config LLVM_ROOT)"
+fi
 
 # ---- dep set resolution --------------------------------------------
 #
@@ -75,29 +75,25 @@ ALL_DEPS=(libffi libpng pixman freetype pcre2 expat glib libjpeg-turbo fontconfi
 # The `draw` group: everything racket/draw's Cairo/Pango FFI stack needs.
 DRAW_GROUP=(libpng pixman freetype pcre2 expat glib libjpeg-turbo fontconfig cairo harfbuzz pango)
 
-# Collect the requested recipe names into a set, expanding group aliases.
-# libffi is always requested.
-declare -A want=( [libffi]=1 )
+# Expand group aliases and validate the requested recipe names. libffi is
+# always requested.
+want=" libffi "
 for tok in $deps_arg; do
   case "$tok" in
-    ""|libffi) ;;
-    draw) for d in "${DRAW_GROUP[@]}"; do want[$d]=1; done ;;
+    draw) want="$want${DRAW_GROUP[*]} " ;;
     *)
-      # Validate against the known recipe set.
-      known=0
-      for d in "${ALL_DEPS[@]}"; do [ "$d" = "$tok" ] && known=1 && break; done
-      if [ "$known" = 0 ]; then
-        echo "build-deps.sh: unknown dep '$tok' (known: ${ALL_DEPS[*]}; group: draw)" >&2
-        exit 2
-      fi
-      want[$tok]=1 ;;
+      case " ${ALL_DEPS[*]} " in
+        *" $tok "*) want="$want$tok " ;;
+        *) echo "build-deps.sh: unknown dep '$tok' (known: ${ALL_DEPS[*]}; group: draw)" >&2
+           exit 2 ;;
+      esac ;;
   esac
 done
 
 # Materialize the build list in canonical order.
 DEPS=()
 for d in "${ALL_DEPS[@]}"; do
-  [ "${want[$d]:-}" = 1 ] && DEPS+=("$d")
+  case "$want" in *" $d "*) DEPS+=("$d") ;; esac
 done
 
 echo "[deps] building: ${DEPS[*]}"
@@ -106,8 +102,8 @@ echo "[deps] building: ${DEPS[*]}"
 # shellcheck disable=SC1091
 source "$here/deps.sh"
 
-export WASM_SRC_DIR="$src"
-export WASM_SHELL_DIR="$here"   # holds wasm-emscripten.cross (meson recipes)
+export WASM_DEPS_ROOT="$root"
+export WASM_RECIPE_DIR="$here"  # holds wasm-emscripten.cross (meson recipes)
 
 # -L flags collected in any order (they apply globally); -l flags in
 # reverse DEPS order: leaves of the dep tree (libffi, libpng, ...) are
@@ -132,7 +128,7 @@ for dep_file in "${DEPS[@]}"; do
              "${DEPS_LIBS[@]+"${DEPS_LIBS[@]}"}")
 done
 
-echo "[gen] wasm_deps.inc + uflags"
+echo "[gen] wasm_deps.inc"
 "$here/symgen.sh" "$symbols_manifest" "$out"
 
 # Persist the link flags for the link step, in final link order (all -L

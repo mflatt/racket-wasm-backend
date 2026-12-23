@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Positive boot check for the DrRacket WASM dist: boot it headless, and confirm
-// it paints its main window onto #frame (non-blank canvas) -- which proves the
+// it paints its main window onto a canvas in .stage (non-blank canvas) -- which proves the
 // startup sequence (splash -> tool-lib -> frame) completed WITHOUT the place
 // crash. Also captures page console/pageerror and watches #log/#status. A clean
 // boot paints ink; a place crash leaves the worker dead and the canvas blank.
@@ -69,7 +69,7 @@ async function main() {
       const status = await page.$eval('#status', (e) => e.textContent).catch(() => '');
       if (log !== lastLog) { process.stderr.write(`[#log] ${log.slice(lastLog.length).replace(/\s+/g, ' ').trim()}\n`); lastLog = log; }
       if (status !== lastStatus) { process.stderr.write(`[#status] ${status}\n`); lastStatus = status; }
-      const ink = await page.$eval('#frame', (cv) => {
+      const ink = await page.$eval('.stage canvas:last-of-type', (cv) => {
         const ctx = cv.getContext('2d');
         const { data } = ctx.getImageData(0, 0, cv.width, cv.height);
         let n = 0;
@@ -80,11 +80,13 @@ async function main() {
         return { w: cv.width, h: cv.height, ink: n };
       }).catch(() => ({ w: 0, h: 0, ink: 0 }));
       const dim = `${ink.w}x${ink.h} ink=${ink.ink}`;
-      if (dim !== lastDim) { process.stderr.write(`[#frame] ${dim}\n`); lastDim = dim; }
+      if (dim !== lastDim) { process.stderr.write(`[canvas] ${dim}\n`); lastDim = dim; }
       if (ink.ink > 200) painted = true;
     }
 
     await page.locator('.stage').screenshot({ path: o.shot }).catch(() => page.screenshot({ path: o.shot }).catch(() => {}));
+    // The splash screen paints even if startup fails after that
+    if (/^Exited/.test(lastStatus)) painted = false;
     process.stdout.write(`\nRESULT painted=${painted} crash=${crashedMsg ? JSON.stringify(crashedMsg) : 'none'}\n`);
     process.exitCode = painted ? 0 : 1;
   } finally {

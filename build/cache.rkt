@@ -1,8 +1,8 @@
 #lang racket/base
 ;; A content-complete runtime cache, keyed by everything that determines the
-;; runtime binary + package payload: the pinned upstream SHA, a hash of the delta
-;; (patches/ + overlay/ + overlay-local/ + the repo-side link glue and wasm-deps
-;; recipe sources), the native-dep selection (WASM_DEPS),
+;; runtime binary + package payload: the pinned upstream SHA, a hash of what this
+;; repo adds to it (the linked glue, how it's linked, the wasm-deps recipe
+;; sources, and package patches), the native-dep selection (WASM_DEPS),
 ;; and the package set (PKGS). Two app configs that differ in any of these get
 ;; separate cache entries and never clobber each other in the one shared clone --
 ;; the Phase 3 "build isolation" win. A config that has already been built is
@@ -27,9 +27,7 @@
 (define cache-root (build-path work-dir "runtime-cache"))
 
 ;; sha1 of a directory tree's contents: sorted "<relpath>:<file-sha1>" lines,
-;; hashed. "" when the dir is absent. Cheap on patches/overlay (modest size); the
-;; point is that any edit to the delta invalidates caches even when PKGS /
-;; WASM_DEPS are unchanged.
+;; hashed. "" when the dir is absent.
 (define (dir-content-hash dir)
   (cond
     [(not (directory-exists? dir)) ""]
@@ -66,9 +64,9 @@
 ;; package/dist metadata records them verbatim so a key mismatch can be reported
 ;; component-by-component (build/metadata.rkt). pkgs/wasm-deps are the make-var
 ;; strings ("" = none).
-;;   'upstream-sha 'upstream-url  the pinned upstream the delta applies onto.
-;;   'delta-hash   sha1 of patches/ + overlay/ + overlay-local/ contents, plus
-;;                 the repo-side link glue (link-glue-names) + wasm-deps recipes.
+;;   'upstream-sha 'upstream-url  the pinned upstream.
+;;   'delta-hash   sha1 of what this repo adds: the linked glue and link recipe,
+;;                 wasm-deps recipes, and package patches.
 ;;   'wasm-deps 'pkgs  the make-var strings.
 ;;   'local-pkgs   a list of (basename . content-hash) -- both *which* packages
 ;;                 and *what's in them* feed the key (so editing one rebuilds).
@@ -78,17 +76,14 @@
 (define (build-key-components #:pkgs pkgs #:wasm-deps wasm-deps
                              #:local-pkgs [local-pkgs '()]
                              #:link-js [link-js '()] #:target [target 'browser])
-  ;; The delta is everything that shapes the runtime besides the upstream pin:
-  ;; patches/ + overlay/ + overlay-local/, plus the former-overlay content that
-  ;; now lives repo-side -- the built-in link-JS glue (only the link-input
-  ;; subset of runtime-glue/; see config.rkt link-glue-names) and the wasm-deps
-  ;; recipe sources.
+  ;; Host-side glue like shell-worker.js is not included, so that editing it
+  ;; doesn't force a relink.
   (define delta
     (sha1 (open-input-string
-           (string-append (dir-content-hash patches-dir) "|"
-                          (dir-content-hash overlay-dir) "|"
-                          (dir-content-hash overlay-local-dir) "|"
+           (string-append (named-files-hash build-dir '("em-build.rkt")) "|"
                           (named-files-hash runtime-glue-dir link-glue-names) "|"
+                          (dir-content-hash glue-c-dir) "|"
+                          (dir-content-hash glue-fonts-dir) "|"
                           (dir-content-hash wasm-deps-src-dir) "|"
                           ;; Catalog-package source patches (build/consume.rkt):
                           ;; editing one changes the cross-compiled .zo, so it must
@@ -197,15 +192,15 @@
 
 ;; The pure cross-compiler SDK, keyed by (delta, wasm-deps) -- one SDK serves
 ;; every app on that native-dep profile. `sdk-cached?` checks the pieces the
-;; consume needs: the retarget files, the tpb32l `system.rktd`, and the in-tree
-;; pkgs (so the base packages register as installed).
+;; consume needs: the retarget files, the tpb32l `system.rktd`, and the base
+;; packages (so they register as installed).
 (define sdk-cache-root (build-path work-dir "sdk-cache"))
 (define (sdk-cache-dir-for key) (build-path sdk-cache-root key))
 (define (sdk-cached? key)
   (define d (sdk-cache-dir-for key))
   (and (directory-exists? (build-path d "cross-compiler"))
        (file-exists? (build-path d "cross-root" "lib" "system.rktd"))
-       (directory-exists? (build-path d "pkgs"))))
+       (directory-exists? (build-path d "cross-root" "share" "pkgs"))))
 
 ;; The cross-installed app payload: the base `share.data` extended with the app's
 ;; packages, keyed by the package set (pkg-key) so it is reused across surfaces /

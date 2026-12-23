@@ -16,6 +16,7 @@ DEP_BUILD_ARGS=(
 )
 DEP_INSTALL_LIB=libexpat.a
 DEP_LINK_FLAGS=(-lexpat)
+DEP_FFI_LIBS=(libexpat)
 DEP_SYMBOLS_MODE=scrape
 DEP_SYMBOLS_SCRAPE='llvm-nm --defined-only --extern-only lib/libexpat.a 2>/dev/null \
   | awk "\$2 ~ /^[TBR]\$/ && \$3 ~ /^XML_/ {print \$3}" \

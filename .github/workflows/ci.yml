@@ -1,9 +1,9 @@
 name: ci
 
 # Build the Racket WASM IDE and run its tests on every push to main (and on
-# PRs). The build is heavy (emsdk + a host threaded Chez + a host Racket), but
+# PRs). The build is heavy (emsdk + a host Racket and Chez Scheme), but
 # the orchestrator's content-addressed .work/ cache makes any push that does NOT
-# change the delta (patches/overlay/wasm-deps/pin/pkgs) a clone-free, emsdk-free
+# change its inputs (runtime-glue/wasm-deps/pin/pkgs) a clone-free, emsdk-free
 # assemble in seconds. We persist that cache (see the `actions/cache` step) so
 # only the first run and delta/pin/pkg changes pay the ~30-45 min cold build.
 #
@@ -38,7 +38,7 @@ jobs:
       # (cache-hit) assemble -- the common case -- is happy with `stable`. A COLD
       # full build additionally needs a host Racket whose VERSION matches the
       # pinned upstream commit (upstream.lock) so the cross-server xpatch loads;
-      # if a delta/pin bump makes the cold build fail resolving that xpatch, pin
+      # if a pin bump makes the cold build fail resolving that xpatch, pin
       # `version:` here to a matching snapshot (or supply --racket). See
       # build-wasm.md "CI".
       - uses: Bogdanp/setup-racket@v1.15
@@ -51,22 +51,17 @@ jobs:
 
       # Provides emcc/emconfigure for the cold path (the emcc link). The action
       # caches the emsdk install itself; harmless on warm runs (no link happens).
-      # Pinned to 5.0.7 (matching the locally-verified-working dev toolchain):
-      # 'latest' silently drifted to 6.0.2 during an 11-day CI gap and broke the
-      # racket-web.js PROXY_TO_PTHREAD proxied-main worker spawn (shell-worker.js's
-      # mainScriptUrlOrBlob fix no longer takes effect on 6.0.2), which races/
-      # aborts the racket-web.data preload fetch and hangs boot at "Preparing (1)"
-      # forever -- see the browser-tests failures on 2026-07-02. Re-verify against
-      # a newer emsdk deliberately (bump this pin + a manual workflow_dispatch)
-      # rather than free-floating on 'latest' again.
+      # Pinned to match the locally verified version. A drifting 'latest' has
+      # broken the browser surface before (see build-wasm.md), so re-verify against a newer emsdk
+      # deliberately (bump this pin + a manual workflow_dispatch).
       - uses: mymindstorm/setup-emsdk@v16
         with:
-          version: '5.0.7'
+          version: '7.0.5'
 
       # Persist the three content-addressed runtime cache layers -- NOT the clone
       # (.work/racket is huge, mutated, and re-synced on demand). The key mirrors
-      # the orchestrator's build-key inputs (delta + pkgs/local-pkgs), so any
-      # delta/pin/pkg change busts it -> full rebuild; otherwise a hit -> fast
+      # the orchestrator's build-key inputs, so any glue/deps/pin/pkg change
+      # busts it -> full rebuild; otherwise a hit -> fast
       # assemble. No restore-keys: content-addressed, so a partial restore is
       # useless.
       - name: Restore runtime cache
@@ -77,18 +72,16 @@ jobs:
             .work/runtime-cache
             .work/sdk-cache
             .work/app-payload-cache
-          key: racket-wasm-cache-${{ runner.os }}-${{ hashFiles('upstream.lock', 'patches/**', 'overlay/**', 'wasm-deps/**', 'runtime-glue/*.js', 'runtime-glue/serve.rkt', 'apps/ide/app.rkt', 'packages/web-repl/**') }}
+          key: racket-wasm-cache-${{ runner.os }}-${{ hashFiles('upstream.lock', 'build/em-build.rkt', 'wasm-deps/**', 'runtime-glue/c/**', 'runtime-glue/fonts/**', 'runtime-glue/node-load-share.js', 'package-patches/**', 'apps/ide/app.rkt', 'packages/web-repl/**') }}
 
       # --- host toolchain (only matters on a COLD orchestrator build) ----------
-      # A cold build needs a NATIVE THREADED host Chez (--scheme) + a host Racket
-      # whose version matches the pin (--racket, for the cross-server xpatch).
-      # Neither exists on a stock runner, and the orchestrator can't bootstrap
-      # Chez (sync's `clean -ffdx` strips boot/pb and the pin vendors ChezScheme
-      # as a tree WITHOUT boot/). So build BOTH from racket/racket at the pin:
-      # provision the pb boot files (racket/src/configure needs ChezScheme/boot/pb
-      # for its CS-only bootstrap -- there is no BC fallback in Chez 10.x), then
-      # `make` builds a threaded host Chez + a version-matched host racket in one
-      # tree. Cached on the pin SHA (rarely changes); a warm orchestrator cache
+      # A cold build needs a host Racket whose version matches the pin (--racket,
+      # to load the cross-compiler), and a host Chez Scheme that matches the one
+      # inside that Racket (--scheme). Neither exists on a stock runner. The
+      # orchestrator can build the Chez Scheme but not the Racket, so build BOTH
+      # from racket/racket at the pin, starting from the pb boot files that
+      # `make fetch-pb` provides, and cache them together. Cached on the pin SHA
+      # (rarely changes); a warm orchestrator cache
       # makes all of this moot (the assemble is toolchain-free).
       - name: Resolve upstream pin
         id: pin
@@ -102,7 +95,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: host-toolchain
-          key: host-toolchain-v3-${{ runner.os }}-${{ steps.pin.outputs.sha }}
+          key: host-toolchain-v4-${{ runner.os }}-${{ steps.pin.outputs.sha }}
 
       # Build only when we'll actually cold-build (orchestrator cache missed) AND
       # we don't already have the toolchain cached.
@@ -116,18 +109,8 @@ jobs:
           git -C host-toolchain checkout --detach "${{ steps.pin.outputs.sha }}"
           chez="$GITHUB_WORKSPACE/host-toolchain/racket/src/ChezScheme"
 
-          # Provision the pb boot files matching the vendored ChezScheme version.
-          # scheme-version #x0a050001 -> 10.5.0.1; racket/pb keeps per-version
-          # branches `v<a>.<b>.<c>-pre-release.<d>-<rev>` carrying petite/scheme.boot.
-          hex=$(grep -oE 'scheme-version #x[0-9a-fA-F]+' "$chez/s/cmacros.ss" | grep -oE '[0-9a-fA-F]{8}$')
-          a=$((16#${hex:0:2})); b=$((16#${hex:2:2})); c=$((16#${hex:4:2})); d=$((16#${hex:6:2}))
-          if [ "$d" -ne 0 ]; then base="v${a}.${b}.${c}-pre-release.${d}"; else base="v${a}.${b}.${c}"; fi
-          branch=$(git ls-remote --heads https://github.com/racket/pb.git \
-                     | sed 's#.*refs/heads/##' | grep -E "^${base}-[0-9]+$" | sort -V | tail -1)
-          [ -n "$branch" ] || { echo "no racket/pb branch for ChezScheme $a.$b.$c.$d (base $base)"; exit 1; }
-          echo "pb boot branch: $branch"
-          git clone --depth 1 --branch "$branch" https://github.com/racket/pb.git "$chez/boot/pb"
-          rm -rf "$chez/boot/pb/.git"
+          # Gets the pb boot files that go with the pinned ChezScheme sources.
+          make -C host-toolchain fetch-pb
 
           # Host racket (--racket): in-tree CS build, bootstrapped from boot/pb.
           ( cd "$GITHUB_WORKSPACE/host-toolchain/racket/src" && ./configure && make -j"$(nproc)" && make install )
@@ -175,7 +158,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: host-toolchain
-          key: host-toolchain-v3-${{ runner.os }}-${{ steps.pin.outputs.sha }}
+          key: host-toolchain-v4-${{ runner.os }}-${{ steps.pin.outputs.sha }}
 
       # Host tools the orchestrator's native wasm-deps build shells out to
       # (glib/pango/cairo/... cross-built via emconfigure): meson drives ninja;
@@ -198,8 +181,8 @@ jobs:
           racket build/main.rkt app apps/ide "${args[@]}"
 
       # End-to-end cairo/png/freetype FFI smoke against the node base runtime.
-      # Runs + asserts on a COLD build (clone present, FFI linkage could have
-      # changed); skips cleanly on a warm build (runtime byte-identical to a
+      # Runs + asserts on a COLD build (FFI linkage could have changed); skips
+      # cleanly on a warm build (runtime byte-identical to a
       # prior green run).
       - name: FFI draw-stack test
         run: bash test/node/run-draw-stack.sh

@@ -13,8 +13,14 @@
 #                       (`--foo=bar` vs `-Dfoo=bar`); the recipe writes
 #                       the form its build system expects.
 #   DEP_INSTALL_LIB     archive filename in install/lib (e.g. libffi.a)
+#   DEP_LONGJMP_FLAG    how setjmp/longjmp is compiled (autotools and cmake
+#                       only); the default must be changed only for a library
+#                       that does not use setjmp
 #   DEP_LINK_FLAGS      bash array; spliced into the final emcc link
 #                       (e.g. -lffi)
+#   DEP_FFI_LIBS        bash array of names that `ffi-lib` should accept as
+#                       being linked into Racket, e.g. libcairo, which also
+#                       covers libcairo.so and libcairo.so.2 (default: none)
 #   DEP_SYMBOLS_MODE    none | explicit | scrape (default: none)
 #   DEP_SYMBOLS         bash array of C symbols (explicit mode)
 #   DEP_SYMBOLS_SCRAPE  shell snippet evaluated from DEP_PREFIX; emits
@@ -29,17 +35,17 @@
 #   wasm_dep_symbols    # appended to the manifest
 #
 # Paths the driver sets before sourcing:
-#   WASM_SRC_DIR        absolute path to racket/src
-#   WASM_SHELL_DIR      absolute path to wasm-shell/ (cross file lives here)
-#   WASM_CACHE_DIR      tarball cache (default $WASM_SRC_DIR/.wasm-cache)
+#   WASM_DEPS_ROOT      absolute path to the directory for all dep builds
+#   WASM_RECIPE_DIR     absolute path to wasm-deps/ (cross file lives here)
+#   WASM_CACHE_DIR      tarball cache (default $WASM_DEPS_ROOT/.wasm-cache)
 #
 # wasm_dep_build also accumulates PKG_CONFIG_PATH after each successful
 # install, so later deps' configure/meson can see earlier deps' .pc
 # files (Cairo needs to find pixman, etc.).
 #
 # Not handled here:
-#   - rktio (in-tree, has its own quirks; built directly by build-wasm.md §1)
-#   - libffi 3.4.x compat: we pin a known-good 3.5.x recipe.
+#   - rktio (in the Racket tree, and built by Racket's own build)
+#   - libffi 3.4.x compat: we pin the version that Racket recommends.
 
 # ----------------------------------------------------------------------
 
@@ -49,6 +55,9 @@ wasm_dep_reset() {
   DEP_BUILD_SYSTEM=autotools
   DEP_BUILD_ARGS=()
   DEP_LINK_FLAGS=()
+  # Must match how Racket is always built for Emscripten
+  DEP_LONGJMP_FLAG=-sSUPPORT_LONGJMP=wasm
+  DEP_FFI_LIBS=()
   DEP_SYMBOLS=()
   DEP_SYMBOLS_MODE=none
   unset -f wasm_dep_patch 2>/dev/null || true
@@ -56,10 +65,10 @@ wasm_dep_reset() {
 
 # Derive the paths every other function uses, after the recipe is sourced.
 wasm_dep_paths() {
-  : "${WASM_SRC_DIR:?WASM_SRC_DIR must be set by the driver}"
+  : "${WASM_DEPS_ROOT:?WASM_DEPS_ROOT must be set by the driver}"
   : "${DEP_NAME:?recipe missing DEP_NAME}"
-  WASM_CACHE_DIR="${WASM_CACHE_DIR:-$WASM_SRC_DIR/.wasm-cache}"
-  DEP_ROOT="$WASM_SRC_DIR/build-${DEP_NAME}-em"
+  WASM_CACHE_DIR="${WASM_CACHE_DIR:-$WASM_DEPS_ROOT/.wasm-cache}"
+  DEP_ROOT="$WASM_DEPS_ROOT/build-${DEP_NAME}-em"
   DEP_SRC="$DEP_ROOT/src"
   DEP_BUILD="$DEP_SRC/build"
   DEP_PREFIX="$DEP_ROOT/install"
@@ -76,7 +85,10 @@ wasm_dep_paths() {
 
 # Hash everything that should invalidate the build.
 wasm_dep_manifest_hash() {
-  { printf '%s\n' "$DEP_VERSION" "$DEP_SOURCE_SHA256" "$DEP_INSTALL_LIB"
+  { # how things are built, including compiler flags:
+    declare -f _wasm_dep_build_autotools _wasm_dep_build_cmake _wasm_dep_build_meson
+    cat "$WASM_RECIPE_DIR/wasm-emscripten.cross"
+    printf '%s\n' "$DEP_VERSION" "$DEP_SOURCE_SHA256" "$DEP_LONGJMP_FLAG" "$DEP_INSTALL_LIB"
     printf '%s\n' "$DEP_BUILD_SYSTEM"
     printf '%s\n' "${DEP_BUILD_ARGS[@]+"${DEP_BUILD_ARGS[@]}"}"
     # The recipe file itself + any sibling patch it applies in wasm_dep_patch
@@ -86,7 +98,7 @@ wasm_dep_manifest_hash() {
     # `<dep>-*.patch`. NOTE: this only tracks a dep's OWN recipe; a patch to a
     # dependency's HEADERS (e.g. glib's gtype.h) does not auto-rebuild its
     # consumers (pango) -- force those manually. See build-wasm.md "Text / Pango".
-    local rdir="${WASM_SHELL_DIR:-}/deps"
+    local rdir="${WASM_RECIPE_DIR:-}/deps"
     if [ -d "$rdir" ]; then
       # `if`, not `[ -f ] && cat`: an unmatched glob makes the test fail, and a
       # trailing failed `&&` list aborts under `set -e`. Deps with no sibling
@@ -172,7 +184,8 @@ _wasm_dep_build_autotools() {
   # png.o aren't compiled with atomics/bulk-memory, and any later
   # link with -pthread fails with
   # "--shared-memory is disallowed by png.o".
-  local emflags="-pthread -sUSE_ZLIB=1 -Wcast-function-type"
+  # Setting CFLAGS suppresses configure's default, so -O2 is explicit.
+  local emflags="-O2 -pthread -sUSE_ZLIB=1 $DEP_LONGJMP_FLAG -Wcast-function-type"
   ( cd "$DEP_BUILD" \
     && CFLAGS="$emflags${CFLAGS:+ $CFLAGS}" \
        CPPFLAGS="$emflags${CPPFLAGS:+ $CPPFLAGS}" \
@@ -182,7 +195,7 @@ _wasm_dep_build_autotools() {
          --prefix="$DEP_PREFIX" \
          "${DEP_BUILD_ARGS[@]+"${DEP_BUILD_ARGS[@]}"}" )
   echo "[$DEP_NAME] build"
-  ( cd "$DEP_BUILD" && emmake make -j"$(_wasm_jobs)" && make install )
+  ( cd "$DEP_BUILD" && emmake make -j"$(_wasm_jobs)" && emmake make install )
 }
 
 _wasm_dep_build_cmake() {
@@ -193,22 +206,24 @@ _wasm_dep_build_cmake() {
   # recipe's DEP_BUILD_ARGS (e.g. -DENABLE_SHARED=OFF). pkg-config
   # vars match what the meson dispatcher uses, for the same reason.
   local em_pc
-  em_pc="$( "${EMSDK}/upstream/emscripten/em-config" CACHE 2>/dev/null )"
+  em_pc="$(em-config CACHE 2>/dev/null)"
+  local emflags="-pthread $DEP_LONGJMP_FLAG" # see _wasm_dep_build_autotools
   PKG_CONFIG_LIBDIR="${PKG_CONFIG_PATH:-}${em_pc:+:$em_pc/sysroot/lib/pkgconfig}" \
   emcmake cmake \
+    -DCMAKE_C_FLAGS="$emflags" \
     -B "$DEP_BUILD" -S "$DEP_SRC" \
     -DCMAKE_INSTALL_PREFIX="$DEP_PREFIX" \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=OFF \
     "${DEP_BUILD_ARGS[@]+"${DEP_BUILD_ARGS[@]}"}"
   echo "[$DEP_NAME] build"
-  cmake --build "$DEP_BUILD" -j "$(_wasm_jobs)"
-  cmake --install "$DEP_BUILD"
+  emmake cmake --build "$DEP_BUILD" -j "$(_wasm_jobs)"
+  emmake cmake --install "$DEP_BUILD"
 }
 
 _wasm_dep_build_meson() {
-  : "${WASM_SHELL_DIR:?WASM_SHELL_DIR must be set by the driver}"
-  local cross="$WASM_SHELL_DIR/wasm-emscripten.cross"
+  : "${WASM_RECIPE_DIR:?WASM_RECIPE_DIR must be set by the driver}"
+  local cross="$WASM_RECIPE_DIR/wasm-emscripten.cross"
   [ -f "$cross" ] || { echo "[$DEP_NAME] missing cross file: $cross" >&2; return 1; }
   echo "[$DEP_NAME] configure (meson)"
   # PKG_CONFIG_LIBDIR overrides pkg-config's default search path
@@ -218,7 +233,7 @@ _wasm_dep_build_meson() {
   # under emcc. Scoping it to our accumulated deps + the Emscripten
   # sysroot keeps cross-build hygiene.
   local em_pc
-  em_pc="$( "${EMSDK}/upstream/emscripten/em-config" CACHE 2>/dev/null )"
+  em_pc="$(em-config CACHE 2>/dev/null)"
   PKG_CONFIG_LIBDIR="${PKG_CONFIG_PATH:-}${em_pc:+:$em_pc/sysroot/lib/pkgconfig}" \
   meson setup "$DEP_BUILD" "$DEP_SRC" \
     --cross-file "$cross" \
@@ -252,8 +267,14 @@ _wasm_dep_register_pkgconfig() {
   esac
 }
 
-# Emit one C symbol per line on stdout. Recipes pick their mode.
+# Emit the dep's part of the manifest that symgen.sh reads: "lib <name>" for
+# each `ffi-lib` name, and then one C symbol per line. Recipes pick their
+# symbol mode.
 wasm_dep_symbols() {
+  local lib
+  for lib in "${DEP_FFI_LIBS[@]+"${DEP_FFI_LIBS[@]}"}"; do
+    printf 'lib %s\n' "$lib"
+  done
   case "${DEP_SYMBOLS_MODE:-none}" in
     none)     ;;
     explicit) printf '%s\n' "${DEP_SYMBOLS[@]+"${DEP_SYMBOLS[@]}"}" ;;

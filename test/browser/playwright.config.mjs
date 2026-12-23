@@ -9,7 +9,7 @@ const baseURL = `http://127.0.0.1:${PORT}`;
 
 export default defineConfig({
   testDir: './tests',
-  // The runtime boot (download ~68MB .data + heap build) is heavy and each Run
+  // The runtime boot (download ~100MB .wasm + share.data) is heavy and each Run
   // spawns a worker, so keep it serial and give generous timeouts.
   fullyParallel: false,
   workers: 1,

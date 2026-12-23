@@ -1,36 +1,29 @@
 ;; Working example for the draw-lib FFI stack on the WASM build.
 ;;
-;; Demonstrates the parts that work today through Phase C
-;; (ffi-lib + get-ffi-obj routed through Chez's static foreign-symbol
-;; table via the rktio dll shim):
+;; Demonstrates:
 ;;
-;;   - libcairo is "loadable" (sentinel handle) and its entry points
-;;     resolve through the shim.
+;;   - libcairo & co. are accessible via `ffi-lib`, because they're linked
+;;     into Racket and declared in runtime-glue/c/em-foreign.c (via the
+;;     generated wasm_deps.inc).
 ;;   - draw-lib's own loader files (racket/draw/unsafe/cairo,
-;;     racket/draw/unsafe/png, racket/draw/unsafe/freetype) load
-;;     cleanly -- which means their bindings to ~400 Cairo + ~150 png
-;;     + ~600 FreeType entry points all resolve.
+;;     racket/draw/unsafe/png) load cleanly, if draw-lib is installed --
+;;     which means their bindings to Cairo and png entry points all resolve.
 ;;   - A real Cairo drawing operation runs end-to-end: image surface
 ;;     allocation, paint, primitives, surface_get_data.
 ;;
-;; Run from the clone's build dir:
-;;   cd .work/racket/racket/src/build/cs/c/wasm
-;;   node racket.js -u .../test/node/draw-stack-test.rkt
+;; Run with a runtime that includes draw-lib, such as the node-repl app:
+;;   cd test/node; node ../../apps/node-repl/dist/racket.js draw-stack-test.rkt
 ;;
-;; (Pipe via stdin if you don't have file access into MEMFS yet:
-;;    cat draw-stack-test.rkt | tail -n +2 | node racket.js
-;;  -- the `tail -n +2` skips the #lang line since the REPL reads
-;;  top-level forms, not modules.)
+;; or see run-draw-stack.sh, which uses the package-agnostic runtime.
 
 #lang racket
 
 (require ffi/unsafe)
 
-;; --- 1. ffi-lib succeeds with any name (Phase C shim) ---------------
+;; --- 1. ffi-lib finds linked libraries ------------------------------
 ;;
-;; Under WASM none of these libraries are loaded via dlopen -- every
-;; call returns a sentinel handle. The actual gate is whether each
-;; symbol was Sforeign_symbol-registered.
+;; Nothing is loaded via dlopen; `ffi-lib` succeeds for the names that are
+;; declared with `racket_em_builtin_library`.
 
 (define cairo  (ffi-lib "libcairo"))
 (define png    (ffi-lib "libpng16"))

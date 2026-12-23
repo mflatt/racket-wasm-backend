@@ -44,7 +44,7 @@
 (define-foreign canvas-destroy
   (foreign-procedure "wasm_canvas_destroy" (int) int))
 
-;; Must match GUI_EVT_FIELDS in racket/src/cs/c/wasm_gui_events.c.
+;; Must match GUI_EVT_FIELDS in runtime-glue/c/wasm_gui_events.c.
 (define GUI-EVT-FIELDS 6)
 
 ;; Drain up to max-records GUI input-event records from the page->worker ring

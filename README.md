@@ -9,17 +9,20 @@ Racket itself running on the page.
 
 **▶ Try the live playground/REPL: <https://racket-wasm.netlify.app/>**
 
-This project is expressed as a *delta* over upstream Racket rather than a fork: a
-Racket orchestrator clones upstream at a pinned commit, applies a small set of
-patches, and drives the cross-build end to end.
+This project builds *unmodified* upstream Racket, which supports Emscripten
+directly, at a pinned commit. It adds the parts that make a complete
+application: native libraries for drawing, a browser console and GUI, packages,
+and a way to bundle everything.
 
 ## What's in this repo
 
-- **Patches** (`patches/` + additive files in `overlay/`) that get upstream
-  Racket CS building for WebAssembly under Emscripten.
-- **A Racket orchestrator** (`build/`) that clones upstream at the pin
-  (`upstream.lock`), applies the delta, drives the cross-build, and packages the
-  result into a static bundle that runs in a browser (or under node).
+- **A Racket orchestrator** (`build/`) that checks out upstream at the pin
+  (`upstream.lock`), drives its Emscripten build, and packages the result into a
+  static bundle that runs in a browser (or under node).
+- **Runtime glue** (`runtime-glue/`): C and JavaScript that connect Racket to a
+  page, linked in through hooks that upstream's build provides.
+- **Native library recipes** (`wasm-deps/`) for the Cairo/Pango stack that
+  `racket/draw` needs.
 - **Sample applications** (`apps/`) — including a browser playground/REPL
   (`apps/ide`, the live demo above) and a node REPL (`apps/node-repl`).
 
@@ -27,24 +30,22 @@ patches, and drives the cross-build end to end.
 
 A few of the less-obvious runtime decisions, for orientation:
 
-- Racket runs in a **dedicated Web Worker** so its blocking `main()`/REPL
-  doesn't freeze the page. The page and the worker exchange console bytes
-  through `SharedArrayBuffer` ring buffers, and the worker parks on input with
-  `Atomics.wait`.
-- The link enables **`-sPROXY_TO_PTHREAD`**, running Racket off the worker's own
+- Racket runs in **Web Workers** so that it doesn't freeze the page. The page and
+  a worker exchange console bytes through `SharedArrayBuffer` ring buffers.
+- Racket is linked with **`-sPROXY_TO_PTHREAD`**, running it off the worker's own
   main thread so Emscripten's main-thread-proxied calls can complete (this is
   what fixed a GLib/font deadlock).
 - The Chez "pb" interpreter is built as **tpb32l** (32-bit pointers, to match
-  WASM32), and boot images are pbchunk-compiled so boot takes ~2 s instead of
-  minutes.
+  WASM32), and the boot files' code is compiled to WebAssembly, so boot takes
+  about a second.
 
 These and the rest of the design history are written up in
 [`build-wasm.md`](build-wasm.md) — see the note on it below.
 
 ## Hosting a generated bundle
 
-The output is just static files (`racket-web.{js,wasm,data}`, `index.html`, and
-the worker glue), but the page **must be served cross-origin isolated**. The
+The output is just static files (`racket-web.{js,wasm}`, `share.data{,.js}`,
+`index.html`, and the worker glue), but the page **must be served cross-origin isolated**. The
 host has to send:
 
 ```
@@ -58,19 +59,18 @@ plain static server will not start the runtime. The repo sets these two ways:
 the dev server `runtime-glue/serve.rkt` sends them on every response, and the
 Netlify deploy ships a `netlify.toml`/`_headers` with them.
 
-**Size caveat.** The runtime payload is large — roughly **~26 MB
-`racket.wasm` + ~87 MB `racket.data`** with the fast-boot images. That's fine
-for demos, playgrounds, and teaching, but likely impractical for a production
-web app where download size matters.
+**Size caveat.** The runtime payload is large: `racket-web.wasm` is roughly
+**100 MB** with the drawing libraries (about 34 MB with gzip, or 28 MB with
+Brotli), including the boot files and main collections, and packages are extra.
+That's fine for demos, playgrounds, and teaching, but likely impractical for a
+production web app where download size matters.
 
 ## Layout
 
 - `build/` — the Racket orchestrator (`racket build/main.rkt <subcommand>`).
-- `patches/` — one diff per modified upstream file, applied to the clone.
-- `overlay/` — additive files copied into the clone.
-- `runtime-glue/` — repo-side runtime glue: the emcc link-JS (passed to the
-  link via `RUNTIME_GLUE_DIR`) + the browser worker bootstrap and dev server.
-- `wasm-deps/` — native-dependency build recipes (passed via `WASM_DEPS_SRC_DIR`).
+- `runtime-glue/` — C glue (`c/`), a font and its configuration (`fonts/`), link
+  JS, the browser worker bootstrap, and the dev server.
+- `wasm-deps/` — native-dependency build recipes.
 - `packages/` — repo-side Racket packages bundled into the build, e.g.
   `web-repl` (the DOM/canvas/REPL collection the browser IDE is built on).
 - `package-patches/` — patches applied to upstream Racket *packages* (as opposed
@@ -78,27 +78,29 @@ web app where download size matters.
 - `apps/` — sample applications (`ide`, `node-repl`); each builds into its own
   `<app>/dist/` (gitignored) — e.g. `apps/ide/dist/`.
 - `examples/` — minimal standalone example app (`hello`).
-- `test/node/` — WASM test/bench scripts, run against the built clone.
-- `upstream.lock` — the pinned upstream commit the delta applies onto.
+- `test/node/` — WASM test/bench scripts, run against the built runtime.
+- `upstream.lock` — the pinned upstream commit.
 - `.work/` — the cloned tree + build artifacts (gitignored, disposable).
 
 ## Prerequisites
 
-- An active **emsdk** (`source <emsdk>/emsdk_env.sh`).
-- A native **threaded host Chez Scheme** (cross-compiler host) — or let the
-  orchestrator build one.
-- A same-version host **Racket** (the `raco setup` cross-server).
+- **Emscripten**: `emcc` and `emconfigure` in `PATH`, such as from an active emsdk
+  (`source <emsdk>/emsdk_env.sh`). Version 7.0.5 is known to work.
+- A host **Racket** of the same version as the pin (`--racket`).
+- `meson`, `ninja`, `cmake`, and `pkg-config`, for the drawing libraries.
+- A matching host **Chez Scheme** is found in the host Racket's build tree, or
+  given with `--scheme`, or else built automatically.
 
 ## Usage
 
 ```sh
-racket build/main.rkt sync          # clone/fast-forward upstream to the pin
-racket build/main.rkt apply         # apply patches/ + overlay/ into the clone
-racket build/main.rkt app apps/ide \
-  --pkgs "draw-lib datalog pict-lib" --wasm-deps draw \
-  --scheme <host-chez> --racket <host-racket>
+racket build/main.rkt app apps/ide --racket <host-racket>
 racket build/main.rkt serve apps/ide/dist 8123   # COOP/COEP server -> http://127.0.0.1:8123/
 ```
+
+The first build checks out upstream automatically. To use a pin that isn't in the
+public repository, put the path or URL of one that has it in `upstream.local`, or
+set `RACKET_WASM_UPSTREAM`.
 
 ## About `build-wasm.md`
 

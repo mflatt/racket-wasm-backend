@@ -76,7 +76,7 @@
 
 ;; Recursively copy the *contents* of src into dst (merging into existing dirs).
 ;; Content-aware: a file whose bytes already match is left untouched, so its
-;; mtime is preserved. This is load-bearing -- re-applying the overlay must NOT
+;; mtime is preserved. This is load-bearing -- re-copying a tree must NOT
 ;; bump the mtime of an unchanged source, or `raco setup` would treat its
 ;; existing .zo as stale and recompile it (e.g. web-repl, which can only compile
 ;; once its package deps like pict-lib are installed). Both args are directories.
@@ -94,7 +94,7 @@
        (when (or (file-exists? d) (link-exists? d)) (delete-file d))
        (copy-file s d)
        ;; Carry the source's permission bits (notably the exec bit on the
-       ;; overlay shell scripts) into the clone.
+       ;; shell scripts).
        (file-or-directory-permissions d (file-or-directory-permissions s 'bits))])))
 
 (define (files-equal? a b)

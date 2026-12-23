@@ -25,8 +25,13 @@
  *
  * The page then writes typed bytes into the input ring and polls the
  * output ring. Because the rings live in the same SharedArrayBuffer,
- * Atomics.wait/notify (the stdin half in wasmfs-stdin.js) coordinate this
- * worker (consumer of stdin) with the page (producer of stdin).
+ * Atomics coordinate this worker (consumer of stdin) with the page (producer
+ * of stdin).
+ *
+ * This side of the rings is `Module.consoleRead` and `Module.consoleWrite`,
+ * which is how an Emscripten build of Racket accesses its console (see
+ * racket/src/ChezScheme/c/em-console.c in the Racket sources). Racket runs in
+ * a pthread, and it calls these functions in this worker's own thread.
  *
  * Persistence (WasmFS + OPFS):
  *   - A persistent home is mounted at /home/web_user on an OPFS backend
@@ -39,6 +44,92 @@
 "use strict";
 
 function post(msg) { self.postMessage(msg); }
+
+/* Ring layout; see wasm_shell_io.c. `ring` is set when the runtime is
+ * initialized, which is before Racket can use the console. */
+var HEAD = 0, TAIL = 1, DATA = 2;
+var ring = null;
+
+/* The heap can grow, in which case Emscripten replaces its views, and a
+ * view created earlier doesn't reach the new part. The rings don't move, so
+ * any view works for them. */
+
+/* Returns a promise that resolves when the input ring's tail is no longer
+ * `tail` */
+function waitForInput(H, tail) {
+  if (Atomics.waitAsync) {
+    var r = Atomics.waitAsync(H, ring.inBase + TAIL, tail);
+    return r.async ? r.value : Promise.resolve();
+  }
+  return new Promise(function (resolve) {
+    (function check() {
+      if (Atomics.load(H, ring.inBase + TAIL) !== tail) resolve();
+      else setTimeout(check, 20);
+    })();
+  });
+}
+
+/* Resolves to a non-empty Uint8Array; there is no EOF for the page's input */
+async function consoleRead(n, nonblocking) {
+  var H = ring.H;
+  var head = Atomics.load(H, ring.inBase + HEAD);
+  var tail = Atomics.load(H, ring.inBase + TAIL);
+  while (head === tail) {
+    if (nonblocking) return null;
+    Atomics.store(H, ring.stateBase, 1);         // waiting for input
+    await waitForInput(H, tail);
+    tail = Atomics.load(H, ring.inBase + TAIL);
+  }
+  Atomics.store(H, ring.stateBase, 0);
+  var bytes = new Uint8Array(Math.min(n, tail - head));
+  for (var i = 0; i < bytes.length; i++, head++) {
+    bytes[i] = Atomics.load(H, ring.inBase + DATA + (head % ring.inCap)) & 0xff;
+  }
+  Atomics.store(H, ring.inBase + HEAD, head);
+  return bytes;
+}
+
+/* Adds as much of `bytes` as fits to the output ring, returning the count */
+function pushOutput(bytes, start) {
+  var H = ring.H;
+  var tail = Atomics.load(H, ring.outBase + TAIL);
+  var room = ring.outCap - (tail - Atomics.load(H, ring.outBase + HEAD));
+  var n = Math.min(room, bytes.length - start);
+  for (var i = 0; i < n; i++, tail++) {
+    H[ring.outBase + DATA + (tail % ring.outCap)] = bytes[start + i];
+  }
+  Atomics.store(H, ring.outBase + TAIL, tail);
+  return n;
+}
+
+/* Writes that are waiting for the page to drain the output ring, if any */
+var pendingOutput = null;
+
+/* Returns undefined if all bytes were written, or a promise to make Racket
+ * wait until the page catches up */
+function consoleWrite(fd, bytes) {
+  if (!pendingOutput) {
+    var pos = pushOutput(bytes, 0);
+    if (pos === bytes.length) return undefined;
+    bytes = bytes.slice(pos);
+  } else {
+    bytes = bytes.slice();
+  }
+  var mine = (pendingOutput || Promise.resolve()).then(async function () {
+    var pos = 0;
+    while ((pos += pushOutput(bytes, pos)) < bytes.length) {
+      await new Promise(function (resolve) { setTimeout(resolve, 5); });
+    }
+    if (pendingOutput === mine) pendingOutput = null;
+  });
+  pendingOutput = mine;
+  return mine;
+}
+
+function printLine(fd, s) {
+  if (ring) consoleWrite(fd, new TextEncoder().encode(s + "\n"));
+  else (fd === 1 ? console.log : console.warn)(s);
+}
 
 function buildModule(init) {
   return {
@@ -65,8 +156,14 @@ function buildModule(init) {
       post({ type: "deps", remaining: remaining });
     },
 
-    print:    function (s) { /* routed via TTY ring; ignore */ },
-    printErr: function (s) { /* routed via TTY ring; ignore */ },
+    consoleRead: consoleRead,
+    consoleWrite: consoleWrite,
+
+    // These get a line at a time of output that doesn't go through
+    // `consoleWrite`: C stdio, messages from Emscripten, and output from a
+    // Racket place, which writes to a duplicate of descriptor 1 or 2.
+    print:    function (s) { printLine(1, s); },
+    printErr: function (s) { printLine(2, s); },
 
     preRun: [
       function () {
@@ -107,10 +204,16 @@ function buildModule(init) {
       var outAddr = M["_shell_out_addr"]();
       var outCap  = M["_shell_out_cap"]();
       /* io-state flag: 1 while the runtime is blocked on stdin (see
-         wasm_shell_io.c / wasmfs-stdin.js). The page polls it to show a
+         wasm_shell_io.c). The page polls it to show a
          "waiting for input" affordance. */
       var ioStateAddr = M["_shell_io_state_addr"] ? M["_shell_io_state_addr"]() : 0;
-      /* DOM RPC slots (see racket/src/cs/c/wasm_dom.c). The page-
+      ring = {
+        H: M["HEAP32"],
+        inBase: inAddr >> 2, inCap: inCap,
+        outBase: outAddr >> 2, outCap: outCap,
+        stateBase: ioStateAddr >> 2,
+      };
+      /* DOM RPC slots (see runtime-glue/c/wasm_dom.c). The page-
          side rAF poller in ide.js consumes commands from cmd_seq /
          cmd_buf and writes replies to reply_seq / reply_buf. */
       var domCmdSeq   = M["_wasm_dom_cmd_seq_addr"]   ? M["_wasm_dom_cmd_seq_addr"]()   : 0;
@@ -121,7 +224,7 @@ function buildModule(init) {
       var domReplyLen = M["_wasm_dom_reply_len_addr"] ? M["_wasm_dom_reply_len_addr"]() : 0;
       var domReplyBuf = M["_wasm_dom_reply_buf_addr"] ? M["_wasm_dom_reply_buf_addr"]() : 0;
       var domReplyCap = M["_wasm_dom_reply_cap"]      ? M["_wasm_dom_reply_cap"]()      : 0;
-      /* GUI input-event ring (see racket/src/cs/c/wasm_gui_events.c). The
+      /* GUI input-event ring (see runtime-glue/c/wasm_gui_events.c). The
          page writes mouse/key/resize records here and Atomics.notify's the
          tail cell; the wasm mred backend's event pump drains them. Only
          present on the browser surface (the accessors are exported there). */
@@ -172,13 +275,13 @@ self.onmessage = function (event) {
   if (!msg || msg.type !== "init") return;
   self.onmessage = null;
   self.Module = buildModule(msg);
-  // Load the package payload loader first. Unlike the boot/collects payload
-  // (baked into racket-web.js by the emcc link), the Racket package tree
+  // Load the package payload loader first. Unlike the boot files and collects
+  // (embedded in racket-web.wasm by the emcc link), the Racket package tree
   // ships as a SEPARATE file_packager artifact -- share.data + share.data.js,
   // built by the orchestrator's `pack-pkgs` step -- so changing packages
   // needn't relink racket-web.*. This loader pushes onto Module.preRun and
   // gates run() via addRunDependency until share.data is fetched into MEMFS,
-  // so /share/pkgs is present before main(), exactly as when it was in-link.
+  // so /racket/share/pkgs is complete before main().
   // It must run before racket-web.js so its preRun registers in time; it
   // reaches FS/addRunDependency (exported on Module) once the runtime is up.
   importScripts("./share.data.js");

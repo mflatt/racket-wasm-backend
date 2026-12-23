@@ -5,7 +5,7 @@
  * program's stdout from the shared-memory output ring onto the page. This is
  * the minimal counterpart to the IDE's ide.js: no editor, no REPL, no DOM RPC
  * -- just "run a module and show its output". The ring read/write protocol is
- * the same one wasm_shell_io.c / wasmfs-console.js define (see ide.js for the full,
+ * the same one wasm_shell_io.c defines (see ide.js for the full,
  * interactive version).
  */
 "use strict";

@@ -13,7 +13,7 @@
 // assembled at runtime via string-append), wait for that text to appear, then
 // strip the exact strings we submitted (echoes + marker). See `submitMarker`.
 
-const RUN_TIMEOUT = 180_000; // browser boot (download ~68MB .data + heap build)
+const RUN_TIMEOUT = 180_000; // browser boot (download ~100MB .wasm + share.data)
 
 /* ---- low-level transcript helpers ---------------------------------- */
 

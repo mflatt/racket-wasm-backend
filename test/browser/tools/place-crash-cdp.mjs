@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// Reproduce the forked-thread (place) foreign-call trap in the browser build.
+// Check that a place runs in the browser build. (Foreign calls in a place's
+// pthread used to trap; this tool finds out where if that happens again.)
 // Boots the IDE dist (apps/ide/dist/), runs a Definitions module that spawns a
 // trivial place via dynamic-place, and captures any trap from ANY target --
 // including the nested pthread workers where the trap fires -- via raw CDP
-// auto-attach. (apps/ide/dist/shell-worker.js must have its printErr forward
-// to console for the emscripten "worker sent an error!" text to surface.)
+// auto-attach.
 //
 //   node tools/place-crash-cdp.mjs [--timeout 180]
 import { spawn } from 'node:child_process';
@@ -24,7 +24,7 @@ for (let i = 2; i < process.argv.length; i++) {
 
 const EDITOR_SRC = `#lang racket/base
 (require racket/place racket/file)
-(define src "#lang racket/base\\n(provide go)\\n(define (go ch) (place-channel-put ch 42))\\n")
+(define src "#lang racket/base\\n(require racket/place)\\n(provide go)\\n(define (go ch) (place-channel-put ch 42))\\n")
 (call-with-output-file "/tmp/pl.rkt" (lambda (o) (write-string src o)) #:exists 'replace)
 (printf "MAIN-BEFORE-PLACE\\n") (flush-output)
 (define p (dynamic-place (string->path "/tmp/pl.rkt") 'go))
@@ -140,7 +140,7 @@ async function main() {
 
   note('setting editor + clicking Run…');
   await cdp.send('Runtime.evaluate', {
-    expression: `(() => { const ed=document.getElementById('editor'); ed.value=${JSON.stringify(EDITOR_SRC)}; ed.dispatchEvent(new Event('input',{bubbles:true})); document.getElementById('run').click(); return 'ran'; })()`,
+    expression: `(() => { document.querySelector('.CodeMirror').CodeMirror.setValue(${JSON.stringify(EDITOR_SRC)}); document.getElementById('run').click(); return 'ran'; })()`,
     returnByValue: true,
   }, pageSession);
 

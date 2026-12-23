@@ -1,325 +1,194 @@
 # Building Racket for WebAssembly (Emscripten)
 
-> **Reading note for the `racket-wasm` standalone repo.** This document was
-> written when the port lived as a *fork* of Racket, so its stage descriptions
-> and `make wasm` invocations are phrased against an in-tree checkout. In this
-> repo the port is a **delta over upstream**: a Racket orchestrator
-> (`build/main.rkt`) clones upstream at the pin in `upstream.lock`, applies
-> `patches/` + `overlay/` into `.work/racket`, then runs the same in-tree
-> `make wasm` flow this doc describes. The mapping:
->
-> | this doc says | in this repo |
-> |---|---|
-> | edit/checkout the Racket tree | `racket build/main.rkt sync apply` (-> `.work/racket`) |
-> | `make wasm SCHEME=.. RACKET=.. PKGS=.. WASM_DEPS=..` | `racket build/main.rkt app apps/ide [--scheme ..] [--racket ..] [--pkgs ..] [--wasm-deps ..]` |
-> | serve the output dir | `racket build/main.rkt serve <dir> [port]` (e.g. `apps/ide/dist`) |
->
-> Everything below — architecture, stages, dep recipes, traps — is unchanged and
-> remains the source of truth for *how* the build works; only the entry point
-> moved. The patch/overlay split is recorded in `extract-manifest.rktd`.
+This document is the design record for the port: how the build works, the native
+dependency recipes, the browser runtime, known traps, and why things are the way
+they are. The orchestrator (`build/main.rkt`) builds *unmodified* upstream
+Racket at the commit in `upstream.lock` and adds this project's parts through
+hooks that upstream's Emscripten build provides.
 
-This document describes the in-progress port of Racket CS to WebAssembly,
-running under Emscripten. The pipeline reaches the point where Chez
-Scheme + libffi + a statically linked `librktio` + a tpb32l-compiled
-`racket.boot` boot together, execute libffi calls into rktio
-successfully, and reach Racket's own startup code. A dedicated
-Emscripten entry point (`racket/src/cs/c/main_em.c`) now populates the
-`racket_boot_arguments_t` struct that `racket/src/cs/c/boot.c` expects
-and calls `racket_boot`, replacing Chez's default `main.c` in the WASM
-link line.
+> **History.** The port started as a fork of Racket and then became a set of
+> patches plus an overlay on upstream. Upstream Racket CS now supports
+> Emscripten directly (see "Cross-compiling for WebAssembly via Emscripten" in
+> its `racket/src/README.txt`), so there are no patches to Racket or Chez Scheme
+> any more. Sections below that describe measurements from the patched era say
+> so.
 
-## Status
+## Building on upstream's Emscripten support
 
-> ⚠️ **Places are disabled on WASM (single-threaded).** Even though the build is
-> `tpb32l` (a *threaded* Chez machine type, so `threaded?` is true), **real
-> places do not work** and are deliberately turned off. A place forks a Chez
-> thread, which on WASM is a new pthread (an emscripten Worker); the **first
-> foreign call inside that pthread traps** — as a `function signature mismatch`
-> in the pb interpreter, or a `__wasmfs_jsimpl_write` `TypeError` — because
-> per-Worker JS-side state (WASMFS backends, the libffi closure function-table)
-> is **not** shared across emscripten Workers; only the wasm linear memory is.
-> This is what crashed DrRacket on startup (it spawns a place for online
-> expansion / background check-syntax); the original `chunk_15941`
-> `function signature mismatch` was **mis-attributed to `call-with-c-return`** —
-> the real culprit is the place pthread. The fix: `patches/racket/src/cs/rumble/
-> place.ss.patch` makes `place-enabled?` return `#f` on `tpb32l`, so
-> `racket/place` transparently falls back to its in-process thread emulation
-> (`racket/place/private/th-place`), exactly as a `--disable-places` build. If
-> you ever want real parallelism on WASM you must solve per-Worker JS state
-> sharing first — do **not** just flip `place-enabled?` back on. Minimal repro
-> (no rebuild): `node test/browser/tools/place-crash-cdp.mjs` spawns a trivial
-> `dynamic-place` and captures the trap from the nested pthread Worker.
+### What upstream provides
 
-Working:
+- A configuration, `configure --host=wasm32-unknown-emscripten`, that builds
+  `racket.js` + `racket.wasm`, and compiles the boot files' machine code (as
+  "pb chunks") to WebAssembly. `--enable-pthread` selects the threaded
+  machine type `tpb32l`, with Racket running in a pthread
+  (`-sPROXY_TO_PTHREAD`) and places enabled.
+- An entry point that sets up boot files, collections, and configuration. Boot
+  files and the main collections are *embedded in* `racket.wasm`
+  (`--embed-file`); there is no `.data` file.
+- A file layout of `/racket/{collects,etc,lib,share}`, so installation-wide
+  packages are at `/racket/share/pkgs` with `/racket/share/links.rktd`.
+- `--enable-emforeign=<file.c>`, which names a C file that defines
+  `racket_em_init_foreign` to register C functions (`Sforeign_symbol`) and to
+  declare libraries that `ffi-lib` should accept
+  (`racket_em_builtin_library`).
+- `EM_LDFLAGS`, a `make` variable of extra arguments for the final `emcc` link.
+- A console protocol: `Module.consoleRead(n, nonblocking)` and
+  `Module.consoleWrite(fd, bytes)`, called in the Emscripten runtime's main
+  thread, implement file descriptors 0-2.
 
-- Chez Scheme builds for WebAssembly via the upstream `--emscripten`
-  configure path (basic pb).
-- First-class continuations work under Chez pb on WASM (the pb
-  interpreter manages its own Scheme stack independent of the WASM
-  call stack).
-- `librktio` cross-compiles cleanly to WASM via Emscripten with a
-  small `__EMSCRIPTEN__` platform branch (committed earlier; see
-  `racket/src/rktio/rktio_platform.h`).
-- libffi 3.5.2 cross-compiles to WASM (`emconfigure ../configure
-  --host=wasm32-unknown-emscripten ...`) and links into Chez's
-  `--enable-libffi` build.
-- A custom `racket.boot` compiled for the **tpb32l** machine type
-  (`uptr = uint32_t`, matching WASM32's pointer width) loads into Chez
-  Emscripten correctly. Racket's `io` layer initializes, calls
-  `rktio_init` through libffi, and successfully invokes follow-on
-  rktio operations on the result.
-- The pb interpreter's `pb_call_*` instructions on tpb32l do
-  `call_indirect` with the same WASM signatures as the C library's
-  actually-compiled functions, so the `null function or function
-  signature mismatch` class that plagues a basic-pb (`uptr =
-  uint64_t`) build does not occur.
+### What this project adds
 
-Done:
+`build/em-build.rkt` drives the build and is the only place that knows about
+the hooks above. For a given native-dependency set, it
 
-- Chez Scheme's default `main.c` calls `Sbuild_heap` and then enters
-  the standard Scheme REPL. Racket's `racket.boot` instead expects to
-  be entered through `racket_boot(racket_boot_arguments_t *)` (see
-  `racket/src/cs/c/boot.c`), which needs `exec-file`, `run-file`,
-  `collects-dir`, `etc-dir`, `k-file`, `segment-offset`,
-  `embedded-interactive-mode?`, `is-gui?` and a handful of other
-  bindings set before `racket.boot` runs its startup. Loaded under
-  Chez's default startup these are unset and `racket.boot` aborts with
-  the `expected ... to start` error.
-- The Emscripten boot harness `racket/src/cs/c/main_em.c` now exists.
-  Rather than mirroring the native `main.c` (which does Windows DLL
-  injection, OS X frameworks, ELF section probing, and embedded
-  boot-file offset discovery — none of it relevant under Emscripten),
-  it is a self-contained ~80-line entry point that `memset`s the
-  struct, points the three boot files at their preloaded MEMFS paths
-  (`/petite.boot`, `/scheme.boot`, `/racket.boot`, all with
-  `offset = 0`, `len = 0` for "read whole file"), passes `argv`
-  through (stripping `argv[0]` per the struct's convention), sets
-  `exec_file`/`run_file`/`k_file` to `argv[0]` (or `"racket"`), and
-  calls `racket_boot`.
+1. builds the native deps (`wasm-deps/build-deps.sh`, see "Native library
+   deps") in `.work/deps`;
+2. writes `.work/glue/em-foreign.c`, a wrapper that includes
+   `runtime-glue/c/em-foreign.c` and the deps' generated `wasm_deps.inc`. The
+   wrapper has hashes of both, because upstream's build notices a change to the
+   named file but not to files that it includes;
+3. runs `racket/src/cs/c/configure` from the clone in `.work/build`, recording
+   the arguments in a stamp so that it reconfigures only when they change;
+4. links twice with different `EM_LDFLAGS`, once for each *surface*, and copies
+   each result to `.work/runtime`:
+   - **node**: `racket.{js,wasm}`, with `node-load-share.js` as a `--pre-js`;
+   - **browser**: `racket-web.{js,wasm}`, with WASMFS, a pthread pool, the
+     console rings, and exports that `shell-worker.js` needs.
 
-- pbchunk is wired into the WASM link (§5): all three boot images are
-  used in their chunked form (`*-pbchunk.boot`) and the 30 generated
-  chunk C files are recompiled with emcc and linked, with `boot.c`
-  built `-DPBCHUNK_REGISTER`. This replaces interpreted boot bytecode
-  with compiled C and **dropped boot from ~5 minutes to ~2 seconds**
-  under `node racket.js`. The cost is binary size: `racket.wasm` grows
-  ~1 MB → ~26 MB and `racket.data` ~47 MB → ~87 MB (irrelevant for the
-  node CLI; matters more for the browser shell's download).
-- Verified end-to-end through Racket: `(+ 4 2)` → `6`, a `for/sum`
-  loop, and `(require racket/list)` (collection load from `/collects`)
-  all evaluate correctly in ~2 s.
-- `boot.c` has `RACKET_BOOT_TIMING`-gated `[boot-timing]` checkpoints
-  to measure boot phases (native builds; see §6 for the node caveat).
+The clone in `.work/racket` stays clean. `build/upstream.rkt` checks out the pin
+and nothing is ever written over it, except ignored files: `make fetch-pb` adds
+Chez Scheme's portable boot files when a host Chez Scheme has to be built.
 
-Open:
+Details worth knowing:
 
-- `main_em.c` now expects a `/collects` tree and `/etc` directory to
-  be preloaded into MEMFS. It also sets `cs_compiled_subdir = 1` so
-  the WASM runtime looks in a machine-specific `compiled` subdirectory
-  instead of accidentally loading host-native fasls from plain
-  `compiled/`.
-- `main_em.c`'s `ba.collects_dir` MUST be **double-NUL-terminated**
-  (`"/collects\0"`). `boot.c:parse_coldirs` treats it as a NUL-separated
-  *list* terminated by a second NUL (mirroring `start/config.inc`'s
-  `scheme_coldir = INITIAL_COLLECTS_DIRECTORY "\0\0"`); a plain
-  `"/collects"` literal makes it read the byte past the path's own
-  terminator out of bounds into adjacent rodata, and when nonzero it
-  walks the C string-constant pool (cairo PostScript/SVG templates, glib
-  paths, PS font keys) as bogus collection dirs — polluting
-  `(current-library-collection-paths)` with 190+ garbage entries (count
-  varies run-to-run; surfaces in any "collection not found" error's
-  search-path dump). `config_dir` is a plain single string and needs no
-  terminator. Fixed 2026-06-11; requires a runtime rebuild to take effect.
-- **TCP/DNS hung instead of erroring** (`tcp-listen`, `tcp-connect`, any
-  hostname lookup) — **fixed by `C1` alone.** The bug: rktio runs
-  `getaddrinfo` on a background **pthread** and the calling Racket thread
-  blocks polling a pipe the worker writes when done. The WASM runtime is
-  single-threaded (Chez pb on the main thread), so on Emscripten the worker
-  can't make progress while the main thread is blocked (it must yield to the
-  JS event loop for the worker to be created and for its main-thread-proxied
-  calls to complete) → unbreakable deadlock. rktio has **five** such
-  helper-thread sites (`getaddrinfo`, the SIGCHLD signal worker in
-  `rktio_process.c`, the background-sleep thread in `rktio_sleep.c`, the
-  pending-`open` thread in `rktio_file.c`) — all transitively gated by
-  `RKTIO_USE_PTHREADS` (`rktio_private.h` derives `SUPPORT_BACKGROUND_SLEEP_THREAD`
-  and `RKTIO_USE_PENDING_OPEN` from it).
+- **A later `-s` setting replaces an earlier one.** `EM_LDFLAGS` comes after
+  upstream's own flags, so our `EXPORTED_FUNCTIONS` and
+  `EXPORTED_RUNTIME_METHODS` must repeat upstream's entries
+  (`upstream-exported-functions`, `upstream-runtime-methods`). Compare with
+  `em-link-flags` in the clone's `racket/src/cs/c/build.zuo` on a pin bump.
+- **`mainScriptUrlOrBlob` must be listed in `INCOMING_MODULE_JS_API`.** Recent
+  `emcc` versions dropped it from the default list and then *silently ignore*
+  the property. The pthread workers then load `shell-worker.js` instead of
+  `racket-web.js`, and the runtime hangs while loading, with no error message.
+- **Content changes in linked files aren't detected.** Upstream's build records
+  the `EM_LDFLAGS` string, but not the content of the files that it names, so
+  `racket.{js,wasm}` in the build directory are deleted before each link.
+- **Glue is linked as object files**, not as an archive: the linker doesn't find
+  `EM_JS` functions in archive members.
+- **All C code is compiled with `-sSUPPORT_LONGJMP=wasm`** to match upstream.
+  Mixing the two `longjmp` implementations is a link error.
+- **`-pthread` everywhere**, since shared memory requires that every object agree.
+- **Paths can't contain spaces**, since they go through shell-split variables.
 
-  **C1 — disable rktio's own pthreads (keep `tpb32l`).** `setup-rktio`
-  (`lib.zuo`) appends `--disable-pthread` to the rktio sub-configure args when
-  `EMSCRIPTEN=t` (last wins over the CS-propagated `--enable-pthread`), so
-  `RKTIO_USE_PTHREADS` is **undefined** for the wasm `librktio` only. That
-  collapses all five thread-spawn sites to their synchronous fallbacks at once
-  — `getaddrinfo` then runs inline and the real Emscripten shim returns a
-  resolution error immediately (it does *not* block), so `tcp-listen` /
-  `tcp-connect` raise a clean `exn:fail:network` ("address-resolution error …
-  gai_err=-2"). Safe because rktio's pthread locks (`ghbn_lock`,
-  `child_status_lock`) exist for thread-safety under concurrent callers
-  (multiple Racket *places*), and single-threaded WASM never has any.
+### Host Racket and host Chez Scheme
 
-  Delta: `patches/racket/src/lib.zuo.patch` (one flag, no rktio source
-  patches). **Verified post-rebuild on both surfaces** (fresh `dist/`):
-  node + browser `tcp-listen` and `tcp-connect` (hostname and numeric) all
-  raise `exn:fail:network` with no hang; `(+ 4 2)` and `(require racket/tcp)`
-  fine on both. Requires a runtime rebuild (and a clean rktio dir, so
-  `--disable-pthread` regenerates `rktio_config.h`).
+Cross-compiling needs a host Racket with the same version as the pin and a host
+Chez Scheme that exactly matches the pinned Chez Scheme version (including its
+pre-release number). `build/toolchain.rkt` finds them:
 
-  **`E` (a fail-fast `do_getaddrinfo → EAI_FAIL` under `__EMSCRIPTEN__`) was
-  tried and found UNNECESSARY.** The hypothesis was that the *synchronous*
-  Emscripten `getaddrinfo` shim would itself block in the `shell-worker`
-  (worker) context even after C1 removed the helper thread. A clean C1-only
-  rebuild (served from a fresh `dist/`) disproved it: the real shim returns
-  `gai_err=-2` instantly for listen, hostname-connect, and numeric-connect on
-  the browser. The earlier "browser needs E / the synchronous shim blocks"
-  belief was a **stale-asset measurement artifact** (see testing gotcha
-  below). E is not in the delta.
+- `--racket <exe>`, or else `racket` in `PATH`. The version is compared to the
+  clone's `racket_version.h`, and a mismatch is an error.
+- `--scheme <exe>`, or else the first matching one of: the one built as part of
+  the host Racket's own source tree, a previously bootstrapped one in
+  `.work/host-chez`, and `scheme` in `PATH`. If none matches, one is built in
+  `.work/host-chez`.
 
-  **Correction to an earlier note in this repo's history:** `--disable-pthread`
-  was at one point dismissed as "not viable, it would flip `tpb32l`→`pb32l`."
-  That conflated *two* `enable_pthread` knobs. The CS-level one
-  (`cs/c/configure`) does set `thread_prefix="t"` → the `tpb32l` machine type,
-  and flipping *that* is the risky path (C2). But `RKTIO_USE_PTHREADS` is
-  rktio's **own** independent flag (`rktio/configure.ac`), only *incidentally*
-  forced to match CS by the propagation at `cs/c/configure:6326`. Overriding
-  that for rktio alone (C1) disables rktio threading while Chez stays threaded
-  — no machine-type change, no source patches per rktio file. The first fix
-  here was a narrower `__EMSCRIPTEN__` guard on just the `getaddrinfo` thread
-  in `rktio_network.c`; it was **incomplete** (left the other four sites live)
-  and was superseded by C1.
+The bootstrap uses `make fetch-pb` plus Chez Scheme's own `configure --threads`.
+Upstream can also bootstrap Chez Scheme by running its compiler in Racket
+(`--enable-racket` without `--enable-scheme`), but that fails at the current pin
+with `foreign-entry?: undefined`: `ChezScheme/s/back.ss` uses `foreign-entry?`
+at load time, and the Racket simulation in `rktboot` doesn't define it.
 
-  **Alternative considered and rejected — make pthreads actually work
-  (`-sPROXY_TO_PTHREAD`).** Run Racket off the main thread so the real main
-  thread services the proxy queue. A pre-warmed pool (`-sPTHREAD_POOL_SIZE`)
-  alone is insufficient (worker creation is fixed but the helper's calls are
-  still proxied to the blocked main thread; the runtime has ~56
-  `proxyToMainThread` sites). PROXY+pool worked on **node** (threaded
-  `getaddrinfo` completes, REPL intact, ~1.2 s boot) but its precondition
-  ("relocate off *the* main thread") doesn't hold on the browser, which
-  already runs Racket inside `shell-worker.js`. It's an asymmetric, node-only
-  capability with real boot cost (an always-on proxy worker + N pooled
-  workers), so it was not adopted *for the TCP/DNS fix*; C1+E is uniform across
-  both surfaces.
+### Using a pin that isn't pushed yet
 
-  **Correction (later):** the "precondition doesn't hold on the browser" claim
-  was wrong -- `-sPROXY_TO_PTHREAD` *does* work on the browser once
-  `Module.mainScriptUrlOrBlob` points the pthread pool at `racket-web.js` (the
-  `importScripts` host otherwise can't supply its own URL). It is now enabled on
-  the browser link to fix the GLib **font** deadlock (a different deadlock than
-  this TCP/DNS one, which C1 still handles). See "Browser text: the GLib thread
-  deadlock and its fix".
+`upstream.lock` has the public URL. To fetch from a different repository, such
+as a local checkout with unpushed commits, set `RACKET_WASM_UPSTREAM` or put the
+URL or path in `upstream.local` (which is ignored by git). The pin's SHA is what
+identifies the build either way.
 
-  **Testing gotcha (cost real time):** `runtime-glue/serve.rkt` roots at
-  `(current-directory)`, so it must be launched **from the app's dist/** (`cd
-  apps/ide/dist && racket ../../../runtime-glue/serve.rkt 8123`). Launching it
-  elsewhere, or leaving
-  stale `serve.rkt` instances from earlier runs holding the port, silently
-  serves an **old** `racket-web.*` — the headless Playwright harness then tests
-  a stale runtime (tell them apart by the version-date in the boot banner, e.g.
-  `…-2026-06-12-…`). Some earlier browser-only conclusions in this history
-  (PROXY/guard "hangs on browser") were measured against such stale assets and
-  are unreliable; the C1+E result above was confirmed against a freshly served
-  `dist/` and by a manual browser run.
-- The browser shell boots much more slowly than node and downloads the
-  larger (~26 MB wasm + ~87 MB data) assets; worth profiling/trimming
-  there (compression, streaming, lazy `/collects`).
-- An Emscripten linear-memory prewarm snapshot (dump WASM memory after
-  boot, restore to skip `Sbuild_heap`) remains the theoretical next
-  ceiling — Chez's own `Ssave_heap`/`Sregister_heap_file` are disabled
-  ("saved heap files are not presently supported"), so it would have to
-  be done at the Emscripten memory level, with `boot.c:215`
-  (`Sbuild_heap`) and the `scheme-start` call as snapshot boundaries.
-  **Deprioritized**: at ~2 s, node boot is already fast enough that
-  this is not worth the complexity for now.
+### Commands
 
-## Prerequisites
+| step | command |
+|---|---|
+| check out the pin | `racket build/main.rkt sync` (also automatic on a build) |
+| build an app | `racket build/main.rkt app apps/ide [--racket ..] [--scheme ..]` |
+| serve an app | `racket build/main.rkt serve apps/ide/dist 8123` |
+| run the core tests | `test/node/run-tests.sh` |
 
-- `emsdk` — install via `git clone https://github.com/emscripten-core/emsdk.git`,
-  then `./emsdk install latest && ./emsdk activate latest`. The scripts
-  below assume `source <emsdk>/emsdk_env.sh` makes `emcc`/`emconfigure`/`emmake`
-  available.
-- A native **host Chez Scheme** (the cross-compiler host for the boot and
-  `racket.boot` stages). A full `make cs` produces one at
-  `racket/src/build/cs/c/ChezScheme/<mach>/...`, but it is no longer
-  required: `make wasm` bootstraps a native threaded Chez under
-  `racket/src/ChezScheme/<mach>/` via the committed pb boot files when
-  none is present. See stage 0 below.
-- A **full Racket** for the cross-root collections stage (it runs
-  `raco`/`raco-cross`). This is the one piece `make wasm` does not build
-  itself: it uses `racket/bin/racket` if present, otherwise pass
-  `RACKET=<path>` (`make wasm RACKET=/path/to/racket`). A `make cs` build
-  provides `racket/bin/racket`.
-- libffi source tarball (release 3.5.x). 3.5.2 is known to work; older
-  3.4.x versions use deprecated Emscripten JS-library names
-  (`generateFuncType`, `uleb128Encode`) that newer emsdk renames.
+A build needs `emcc` and `emconfigure` in `PATH` (from an activated emsdk or a
+package manager), plus `meson`, `ninja`, `cmake`, and `pkg-config` for the
+`draw` native deps.
 
-## Build sequence
+### Traps to remember
 
-The full pipeline is six stages. All paths below are relative to the
-repository root. The work directories that get created live under
-`racket/src/` and are gitignored.
+- **Function pointers must be called at their real types.** WebAssembly's
+  `call_indirect` checks signatures and traps, where native ABIs tolerate a
+  mismatch. See "Text / Pango" for the cases that came up.
+- **`serve.rkt` serves `(current-directory)`.** `main.rkt serve <dir>` sets that.
+  A stale server that still holds the port silently serves an old runtime, which
+  has led to wrong conclusions more than once; check the boot banner.
+- **There are no sockets.** `tcp-connect` and `tcp-listen` raise
+  `exn:fail:network` promptly on both surfaces. If they ever hang after a pin
+  bump, suspect a helper pthread in rktio's name lookup that needs the
+  runtime's main thread to make progress.
+- **Fixnums are 30 bits** on `tpb32l`, so bignums appear much sooner than on a
+  64-bit platform.
 
-### Integrated entry point: `make wasm`
+### Native library deps (libffi + the Cairo/Pango stack)
 
-The build is wired into the stock build system as a target:
+Cross-compiled native libraries are built by the recipe driver in `wasm-deps/`:
 
 ```sh
-source <emsdk>/emsdk_env.sh
-make wasm SCHEME=<native-threaded-host-scheme> RACKET=<host-racket> \
-     RUNTIME_GLUE_DIR=<racket-wasm>/runtime-glue \
-     WASM_DEPS_SRC_DIR=<racket-wasm>/wasm-deps
+wasm-deps/build-deps.sh --root .work/deps --out .work/deps/out-draw --deps draw
 ```
 
-(The two `*_DIR` vars point at racket-wasm's repo-side link glue and
-native-dep recipes; the orchestrator sets them automatically.)
+`build/em-build.rkt` runs it before configuring Racket, because the Chez Scheme
+kernel needs libffi's headers. `--deps` is a list of recipe names from
+`wasm-deps/deps/`, plus the group alias **`draw`**, which expands to the
+`racket/draw` stack (`libpng pixman freetype pcre2 expat glib libjpeg-turbo
+fontconfig cairo harfbuzz pango`, in leaf→root order; fontconfig must precede
+cairo, and harfbuzz must precede pango). An app selects deps with `'wasm-libs`
+in its manifest or `--wasm-deps`. **libffi is always built first.**
 
-`make wasm` runs `main.zuo`'s `wasm` target, which calls `build-base
-"cs/c"` in a `wasm?` mode: it injects the cross-configure flags
-(`--enable-pb --enable-mach=tpb32l --enable-crossany
---host=wasm32-unknown-emscripten`), defaults `CONFIGURE_WRAPPER` to
-`emconfigure`, forces `CROSS_MODE=cross`, runs the CS `build` (configure
-+ cross-build the tpb32l kernel, rktio, boot images, pbchunk), then runs
-`wasm-setup` (cross `raco pkg install` + `raco setup`, compiling
-collections to `compiled/tpb32l`), and finishes at the `wasm` emcc-link
-target in `racket/src/cs/c/build.zuo`.
+Each dep is built in `<root>/build-<name>-em/`, and a manifest hash there skips
+the build when nothing changed. Two outputs go in `--out`:
 
-That link target emits **both** runtime surfaces into
-`racket/src/build/cs/c/wasm/`, with the target `.zo` packaged in:
+- `wasm_deps.inc`: `Sforeign_symbol` registrations and
+  `racket_em_builtin_library` declarations, included by the `em-foreign.c`
+  wrapper;
+- `.wasm-deps-linkflags.txt`: the `-L`/`-l` flags in final link order.
 
-- the **node** REPL -- `racket.{js,wasm,data}` (run with
-  `echo '(+ 1 2)' | node racket.js`); and
-- the **browser** runtime -- `racket-web.{js,wasm,data}` (adds the
-  browser-only `wasm_shell_io.o`, the SAB/DOM exports, WASMFS + an
-  OPFS-backed `/home/web_user`, and the `wasmfs-stdin.js` (`--js-library`)
-  / `wasmfs-console.js` (`--js-library`) console glue).
+Registering a function references it, so the linker keeps it; no `-Wl,-u` flags
+are needed. **Don't run two dep builds with the same `--root` at once**: they
+overwrite each other's build directories.
 
-**The link emits only the runtime, not the page.** As of the
-runtime/surface decoupling (project roadmap Phase 0), the `wasm` target no
-longer stages any page assets next to the binary. The host-side glue
-(`shell-worker.js`, the COOP/COEP dev server `serve.rkt`) and the page
-**surface** (`index.html`/`ide.js`, the DrRacket-like IDE) live **repo-side**, not
-in the clone -- under `runtime-glue/` and `apps/ide/public/` respectively -- and
-the orchestrator's `collect-outputs` (`build/stages.rkt`) copies them into
-`dist/` alongside the runtime. This is the seam that lets a different surface
-ship against the same runtime binary without re-linking; see the project
-roadmap.
+Each `deps/<name>.sh` sets some `DEP_*` variables, and `deps.sh` provides the
+fetch / configure / build / cache logic. In brief:
 
-**Surface selection (`target`).** Although the one `wasm` make target always
-builds *both* surfaces (so the runtime cache stores the union), an app declares
-which one it ships via its manifest's `'target` field -- `'browser` (default) or
-`'node`. `collect-outputs` copies only that subset into `dist/`: a browser app
-gets `racket-web.{js,wasm,data}` + the separate package payload
-`share.data`/`share.data.js` + the worker glue `shell-worker.js`; a node app gets
-`racket.{js,wasm,data}` only (packages are baked into `racket.data`, and it needs
-no browser glue). `target` is *not* part of the build-key -- it only filters the
-copy, so a browser and a node app with the same `pkgs`/`wasm-libs` share one
-cache entry. `serve.rkt` is repo-side glue and is **not** copied into `dist/`;
-run it in place against the output dir: `racket runtime-glue/serve.rkt 8123`
-(sets the COOP/COEP headers `SharedArrayBuffer` needs), or use
-`racket build/main.rkt serve <dir> [port]`, then open `/` (the surface's entry
-page is `index.html`).
+```sh
+DEP_NAME=libpng
+DEP_VERSION=...
+DEP_SOURCE_URL=https://...             # omit for libs Emscripten
+DEP_SOURCE_SHA256=...                  #   already bundles (USE_FOO=1)
+DEP_BUILD_SYSTEM=autotools             # or "meson" or "cmake"
+DEP_BUILD_ARGS=(--enable-static ...)   # autotools style, or -Dfoo=bar (meson)
+DEP_INSTALL_LIB=libpng16.a
+DEP_LINK_FLAGS=(-lpng16)
+DEP_SYMBOLS_MODE=scrape                # or "explicit" or "none"
+DEP_SYMBOLS=()                         # for "explicit"
+DEP_FFI_LIBS=(libpng16 ...)            # names that `ffi-lib` should accept
+```
 
-The browser-link flags live in the `wasm` target itself. (The legacy
-`install-wasm-browser-shell.rkt` staging script, which predated the decoupled
-path and listed the old in-clone asset names, has been dropped from the delta.)
+`DEP_FFI_LIBS` matters: upstream's `ffi-lib` succeeds only for declared
+libraries, so a library that a package opens by name needs its base name there.
+A dep that no package opens directly (pixman) doesn't need it.
+
+Meson recipes use `wasm-deps/wasm-emscripten.cross`. `PKG_CONFIG_PATH`
+accumulates as deps are installed, so later deps find earlier ones.
+
+libffi must be 3.5 or later. Older versions use Emscripten JS-library names
+(`generateFuncType`, `uleb128Encode`) that newer `emcc` versions renamed. The
+recipes are part of the build key, so editing one invalidates cached runtimes.
 
 #### Building a custom app (`make-wasm-racket` / the `app` subcommand)
 
@@ -342,10 +211,10 @@ It wraps `build-runtime` (`build/stages.rkt`), differing only in the output
 `read-app-manifest` normalizes it and `run-app-manifest` builds it.
 `racket build/main.rkt app <dir>` builds into `<dir>/dist` (override `--dest`).
 `examples/hello/` is the minimal example: a non-IDE page that seeds a `main.rkt`
-into MEMFS, runs it (`argv ["-u" "/tmp/main.rkt"]`), and drains its stdout from
+into the FS, runs it (`argv ["-u" "/tmp/main.rkt"]`), and drains its stdout from
 the output ring -- the smallest counterpart to `ide.js`. `apps/node-repl/` is the
 node-target counterpart: a manifest-only app (`'target 'node`, no page surface)
-whose `dist/` is `racket.{js,wasm,data}`, run directly as a Racket REPL with
+whose `dist/` is `racket.{js,wasm}` plus `share.data{,.js}`, run directly as a Racket REPL with
 `node apps/node-repl/dist/racket.js`.
 
 **The IDE is just an app (dogfood).** There is no bespoke IDE build and no
@@ -361,42 +230,24 @@ the IDE has no privileged path.
 
 **Local app packages (`#:local-pkgs`).** Catalog packages come from `#:pkgs`
 (by name); an app's own packages are passed as **source dirs** in
-`#:local-pkgs` and installed into `share/pkgs` via `raco pkg install --copy`,
-so app code can live anywhere -- the clone stays pure upstream-delta. The
-orchestrator threads them as the `LOCAL_PKGS` make var into `main.zuo`'s
-`install-base-pkgs`, which (per package) `update --copy`s an already-present one
-or `install --copy`s a new one (neither `raco` verb is idempotent on its own).
-A `--link` from an outside path would record an absolute *host* path in
-`links.rktd` that doesn't exist in MEMFS, which is why local packages must be
-**copied** into `share/pkgs` (where the wholesale wasm preload picks them up).
-Their contents feed the build-key, so editing a local package rebuilds.
-
-The repo's own `web-repl` helper package is itself a `#:local-pkgs` entry now:
-it lives at `packages/web-repl` (no longer `overlay-local/`, no longer in the
-clone), and the default IDE build ships it via `default-local-pkgs`
-(`build/config.rkt`). The clone-free consume keeps it on the `--copy` (source)
-path -- only catalog packages are stripped into the binary catalog.
+`#:local-pkgs`, so app code can live anywhere. The consume step installs them
+with `raco pkg install --copy`: a `--link` from an outside path would record a
+*host* path in `links.rktd` that doesn't exist in the runtime's file system.
+Their contents feed the payload key, so editing a local package rebuilds the
+payload. The repo's own `web-repl` (`packages/web-repl`) is a local package of
+the IDE.
 
 **App-supplied link JS (`#:pre-js` / `#:post-js` / `#:extern-pre-js`).** An app
-can contribute its own JS to the emcc link via the manifest fields `'pre-js`,
+can contribute its own JS to the `emcc` link via the manifest fields `'pre-js`,
 `'post-js`, `'extern-pre-js` (each a list of app-relative `.js` paths, a bare
-string accepted as one). `read-app-manifest` resolves them to absolute paths;
-`make-wasm-racket` threads them through `build-runtime`, which passes them to
-`make-wasm` as the space-joined `LINK_PRE_JS` / `LINK_POST_JS` /
-`LINK_EXTERN_PRE_JS` make vars (plus `APP_TARGET`). The `Makefile`'s `BUILD_VARS`
-forwards them to the `zuo . wasm` invocation, `main.zuo` propagates them into the
-`cs/c` sub-build's vars, and the `wasm` link target in
-`racket/src/cs/c/build.zuo` shell-splits each and appends `--pre-js <path>` (etc.)
-**after** its own built-in glue (`node-tty.js`/`wasmfs-console.js`, the
-`node-locate-file.js` extern-pre-js), so an app's JS runs after — and can override
-— the runtime's. The JS lands in the app's **target surface only** (a node app's
-JS in `racket.*`, a browser app's in `racket-web.*`); the one `wasm` target still
-builds both surfaces, `APP_TARGET` just selects which link gets the JS. Because
-the JS changes the linked binary, its **contents feed the build-key** (so editing
-a pre-js file relinks), together with the target — meaning an app *with* link JS
-keys separately per surface, while link-JS-free apps key exactly as before and a
-node/browser pair still shares one cache entry. Like `LOCAL_PKGS`, the paths pass
-through a make var that is shell-split downstream, so they must not contain spaces.
+string accepted as one). `read-app-manifest` resolves them to absolute paths,
+and `build-em-runtime!` adds them to `EM_LDFLAGS` after the built-in glue, so an
+app's JS runs after the runtime's and can override it. The JS lands in the app's
+**target surface only** (a node app's JS in `racket.*`, a browser app's in
+`racket-web.*`). Because the JS changes the linked binary, its **contents feed
+the build-key**, together with the target: an app *with* link JS keys separately
+per surface, while link-JS-free apps share one cache entry. The paths can't
+contain spaces.
 
 **Build hooks (`'hooks`).** The manifest may carry a `'hooks` field: a hash
 mapping a hook-name symbol to a procedure the build calls at that point. The only
@@ -422,53 +273,53 @@ the `[{name, code}, …]` JSON, splices it in place of the token, and writes
 #### Runtime cache (build isolation)
 
 The runtime binary + package payload are fully determined by the **pinned
-upstream SHA**, a **hash of the delta** (`patches/` + `overlay/` +
-`overlay-local/`), the native-dep selection (**`WASM_DEPS`**), the package
-set (**`PKGS`**), the **local packages** (`#:local-pkgs`, hashed by content),
-and — when an app supplies emcc link JS — that **JS's contents plus the surface
-it targets** -- *not* by the page surface. `build/cache.rkt` hashes those
+upstream SHA**, a **hash of this repo's build inputs** (`build/em-build.rkt`,
+`runtime-glue/{c,fonts}`, `node-load-share.js`, `wasm-deps/`, and
+`package-patches/`; the metadata still calls it `delta-hash`), the native-dep
+selection (**`WASM_DEPS`**), the package set, the **local packages** (hashed by
+content), and, when an app supplies link JS, that **JS's contents plus the
+surface it targets** -- *not* by the page surface. `build/cache.rkt` hashes those
 into a short **build-key** and caches the runtime set (`runtime-output-names`)
-under `.work/runtime-cache/<key>/`. (The link-JS component is omitted entirely
-when an app has none, so keys for link-JS-free apps are byte-identical to before
-the field existed.) `build-runtime` (`build/stages.rkt`) checks it first:
+under `.work/runtime-cache/<key>/`. `build-runtime` (`build/stages.rkt`) checks
+it first:
 
 - **cache hit** -- a config built before is reassembled by *copying from the
-  cache*: no `make`, no relink, and no mutation of the shared clone. Two apps
-  with different configs therefore get separate cache entries and never clobber
-  each other in the one clone -- the "build isolation" the roadmap calls for.
-- **cache miss** -- a normal `make wasm` into the clone, then the runtime set is
-  snapshotted into the cache for next time.
+  cache*: no `make` and no relink. Two apps with different configs get separate
+  cache entries and never clobber each other.
+- **cache miss** -- `build-em-runtime!`, and then the runtime set is copied into
+  the cache for next time.
 
 Only the heavy runtime set is cached; glue (`runtime-glue/`) and the page surface
 (an app's `public/`) are repo-side and copied fresh on every
 assemble, so editing a surface or `serve.rkt` is picked up immediately and never
-invalidates the cache. Editing the delta (any patch/overlay file) *does* change
-the build-key, so the cache self-invalidates. `--force` (CLI) / `#:force?`
+invalidates the cache. Editing any of the hashed inputs *does* change the
+build-key, so the cache self-invalidates. `--force` (CLI) / `#:force?`
 (`make-wasm-racket`) bypasses the cache and forces a real build. Entries are
-large (~100 MB each); they live under the disposable `.work/`.
+large (~200 MB each); they live under the disposable `.work/`.
 
 ##### Package-blank runtime/SDK; packages via the clone-free consume
 
 `build-runtime` keeps the runtime in **three independently cached layers**. Only
-the base needs the clone+emsdk; the app's packages are added **clone-free** by
-cross-installing them against a pure SDK (the same path an external consumer uses
--- the full dogfood). The two clone-bound make targets -- `wasm` and
-`wasm-cross-sdk` -- are **always `PKGS=`/`LOCAL_PKGS=`** (package-agnostic):
+the first two need the clone and `emcc`; the app's packages are added
+**clone-free** by cross-installing them against a pure SDK, which is the same
+path that an external consumer uses:
 
-- **Base runtime** (`ensure-base-runtime!`, clone+emsdk) -- `make wasm` with
-  `PKGS=`, then `pack-packages` packs the package-agnostic **base `share.data`**
-  (the clone's core tree, emsdk-free). The browser link bakes only boot images +
-  collects into `racket-web.data`; packages are never in the link (they're the
-  separate `share.data`, see "Packages as a separate data file"). Binaries + base
-  `share.data` cache together under **base-key** (omits `pkgs`/`local-pkgs`) -- one
-  emcc link + one base pack, reused by every app on the same (delta, `wasm-deps`,
-  link-JS, target). Needs the emsdk on a miss.
-- **Pure SDK** (`ensure-sdk!`, clone, emsdk-free) -- `build-cross-sdk` runs `make
-  wasm-cross-sdk` `PKGS=` + `package-cross-sdk` to emit the `cross-sdk` artifact
-  (retarget files + `tpb32l` cross-root + the in-tree `pkgs/`). Keyed by **(delta,
-  `wasm-deps`)** -- one SDK serves every app on that native-dep profile. Needs a
-  **warm clone** (the cross-sdk can't cold-bootstrap), which the preceding base
-  build provides.
+- **Base runtime** (`ensure-base-runtime!`) -- `build-em-runtime!` links both
+  surfaces, then `pack-packages` packs the package-agnostic **base
+  `share.data`**. That has just the `base` and `racket-lib` packages, installed
+  into `.work/base-share`. They have only metadata, since the collections that
+  they stand for are the main ones, but they must register as installed or else
+  every catalog package would fetch them. They're not installed in Racket's own
+  build, because that would embed a `links.rktd` in `racket.wasm` that the
+  payload couldn't replace. Binaries + base `share.data` are cached under
+  **base-key** (omits `pkgs`/`local-pkgs`), reused by every app with the same
+  (build inputs, `wasm-deps`, link JS, target).
+- **Pure SDK** (`ensure-sdk!`) -- `build-em-content!` runs upstream's
+  `em-content` target, and `package-cross-sdk` collects the result (retarget
+  files + `tpb32l` cross-root). Keyed by **(build inputs, `wasm-deps`)**: one SDK
+  serves every app on that native-dep profile. Upstream configures the kernel for
+  Emscripten first, so *producing* an SDK needs `emcc` (it didn't in the patched
+  era); *using* one doesn't.
 - **App payload** (`ensure-app-payload!` -> `cross-install`, **clone-free,
   emsdk-free**) -- the only place the app's `pkgs`/`local-pkgs` flow. It
   cross-compiles them to `tpb32l` against the SDK **via a built-package catalog**
@@ -503,7 +354,7 @@ host trees. `lib-dir`'s `system.rktd` makes the cross target `tpb32l`.
    subprocess** (`build/strip-catalog.rkt`, see below). The catalog **accumulates**
    (`--skip-installed`
    -> incremental) and is keyed by the SDK because its `tpb32l` `.zo` depend on
-   the delta + `wasm-deps`. The strip `STRIP-MODE` is the size knob: `'built`
+   the build inputs + `wasm-deps`. The strip `STRIP-MODE` is the size knob: `'built`
    keeps source (a pure copy that never reads a `.zo` -- host-safe), `'binary-lib`
    drops source/docs (`.zo`-only). See "Binary-only packages via the catalog".
 2. **Final consume** (`cross-install`) -- install the app's `pkgs` **from the
@@ -511,7 +362,7 @@ host trees. `lib-dir`'s `system.rktd` makes the cross target `tpb32l`.
    addon, selecting just this app's closure out of the (possibly multi-app)
    catalog; `local-pkgs` install by `--copy` (they stay source -- they're tiny and
    you may be editing them). Harvest the `tpb32l` delta, verify each requested
-   package produced a `.zo`, merge `/share/links.rktd`, and `extend-data-package!`.
+   package produced a `.zo`, merge `/racket/share/links.rktd`, and `extend-data-package!`.
 
 Both passes keep their hostzo/xtgt compile shadows (staging's under the catalog
 dir, the final pass's under `consume-work-cache`, both per-SDK) so repeats only
@@ -525,7 +376,7 @@ binary, can't be layered on). Both surfaces consume the same surface-independent
 `share.data` payload: the browser loads it via `importScripts` (shell-worker.js),
 node via `node-load-share.js`'s indirect-eval (a `--pre-js` on the node link). So a
 package change is an emsdk-free `cross-install` for node too -- the node
-`racket.data` carries only the core (`/collects` + boot), never the app packages.
+`racket.wasm` carries only the core (collections + boot), never the app packages.
 
 > First-consume cost: with an empty catalog + compile shadows, the staging pass
 > regenerates the host-form + target bytecode of the new packages' dependency
@@ -542,10 +393,9 @@ under `'components`, the *inputs* that produced it: `upstream-sha`/`upstream-url
 `delta-hash`, `wasm-deps`, `pkgs`, `local-pkgs` (each `(basename . content-hash)`),
 the surface-tagged `link-js` component (or `#f`), and `target`. It also records
 the build's `racket-version` -- **informational provenance only, deliberately
-*not* part of the key** (the key is the delta + dep set; host == target version
-per this doc's `RACKET=` rule). `build/cache.rkt` is the single source of truth:
+*not* part of the key** (the pin determines the version, and the host must match). `build/cache.rkt` is the single source of truth:
 `build-key-components` builds the components hash, `key-from-components` hashes it
-into the key (the exact historical join, so existing cache entries stay valid),
+into the key,
 and `build-key` composes the two.
 
 A **distributable binary package** is just a directory of the full runtime set
@@ -589,10 +439,10 @@ so the distribution is license-compliant. `build/licenses.rkt`
   *Dependencies* (per dep). Written last so it links the final tree.
 
 **Discovery is clone-driven and cache-keyed.** All texts except the repo licenses live
-in the disposable clone (`<clone>/racket/src` + the extracted dep sources), which
-exists only on a build **miss**. So `assemble-licenses!` runs in
+in the disposable clone (`<clone>/racket/src`) or `.work/deps` (the extracted dep sources), which
+exist only on a build **miss**. So `assemble-licenses!` runs in
 `ensure-base-runtime!` (writing the tree into the **base cache**, keyed by
-`wasm-deps`+delta -- exactly what the dep license set depends on) and in
+`wasm-deps`+build inputs -- exactly what the dep license set depends on) and in
 `package-cross-sdk` (writing into the SDK). `collect-outputs` / `build-package` /
 `assemble-from-package` then **copy** the prebuilt `licenses/` tree from the
 cache (or the consumed package) into `dist/` -- they never regenerate it, so it
@@ -600,7 +450,7 @@ survives cache hits and the clone-free `--runtime` path. `cache-complete?` takes
 `#:require-licenses?` (the base layer passes `#t`) so a cache entry predating
 license collection is rebuilt once.
 
-**Deps are found by scanning** `<clone>/racket/src` for `build-<name>-em` dirs --
+**Deps are found by scanning** `.work/deps` for `build-<name>-em` dirs --
 exactly the wasm-deps recipes that ran (libffi always + whatever `WASM_DEPS` /
 the `draw` alias selected), so no knowledge of the dep-set string or the bash
 alias is needed. rktio is in-tree (no `build-*-em` dir) and covered by Racket's
@@ -624,13 +474,10 @@ cross-compile **new** `raco` packages for `tpb32l` you also need a
 the runtime package). `racket build/main.rkt cross-sdk [<app-dir>]` builds it
 into `<app-dir>/cross-sdk/` (override `--dest`) plus a sibling `.tar.gz`.
 
-The crucial property: **the cross-compiler and the `tpb32l` `.zo` are
-emscripten-independent** -- pure target bytecode. The emscripten-ness lives
-entirely in the C runtime (kernel + emcc link), which the runtime package
-ships. So producing the SDK is a normal Racket pb/`tpb32l` cross-compile that
-needs **no emsdk at all** -- only a native threaded host Chez (`--scheme`) and a
-same-version host Racket (`--racket`). Its `tpb32l` output is ABI-compatible
-with the emscripten runtime because both target `tpb32l`.
+The cross-compiler and the `tpb32l` `.zo` files that it generates are
+independent of Emscripten: they're pure target bytecode. So *using* the SDK needs
+only a same-version host Racket, with no `emcc`. *Producing* it goes through
+upstream's Emscripten configuration, which does need `emcc`.
 
 The SDK contains (`build/config.rkt` `cross-sdk-layout`, collected by
 `build/stages.rkt` `package-cross-sdk`):
@@ -640,42 +487,22 @@ The SDK contains (`build/config.rkt` `cross-sdk-layout`, collected by
   the `tpb32l` target. All three are **host-arch + Racket-version locked** (Chez
   fasl, version-stamped) and **cannot** be regenerated by a consumer, so they
   pin the SDK to a host OS/arch + Racket version.
-- **`cross-root/`** -- `collects/` + `share/pkgs/` carrying **both sources and
-  the in-place `tpb32l` `.zo`** (~47M), plus `links.rktd`/`etc`/`config` and
+- **`cross-root/`** -- `collects/` + `share/pkgs/` (just the base packages) carrying **both sources and
+  the `tpb32l` `.zo`**, plus `links.rktd`/`etc`/`config` and
   `lib/system.rktd` (which records `target-machine tpb32l` -- the consume path
   reads it to know it must cross-compile for `tpb32l`, not the host). The
   sources let the consumer's racket regenerate its host-loadable shadows on
   demand, so the ~143M `build/zo` (host-arch bytecode keyed by *absolute host
   paths*, non-portable) and `build/cs/c/compiled` are deliberately **not**
   shipped -- they rebuild on the consumer.
-- **`pkgs/`** (a SIBLING of `cross-root`, ~24M) -- the in-tree bootstrap packages
-  (racket-lib, base, net-lib, ...) the cross-root's `links.rktd` references as
-  `(up up #"pkgs" X)`, which resolve relative to `<cross-root>/share` to
-  `<sdk>/pkgs`. The consume points the install's `links-file` at the cross-root,
-  so these must be present for the base packages to register as installed (else
-  the whole base closure re-fetches). Mirrors `pack.rkt` `links-pkgs-roots`.
 - **metadata** (`kind: 'cross-sdk`) recording the `build-key` (matching the
   runtime package for the same package set), plus `host-machine` + `chez-version`
   + `racket-version` as the **hard** host-compatibility gate.
 
-Production path: `make wasm-cross-sdk` (the `sdk?` flavor of `main.zuo`'s
-`build-base`). It is the same `--enable-pb --enable-mach=tpb32l
---host=...-emscripten` cross as `make wasm`, but **without** the `emconfigure`
-wrapper (native `cc` -- the patched configure presets the cross 32-bit sizeof so
-no `emcc` is needed) and the flow **stops after `wasm-setup`** instead of
-running `wasm-deps` + the emcc link. The `--host=...-emscripten` marker still
-makes `cs/c/build.zuo` stop at boot images (no native executable). The one extra
-`cs/c` change is that `sdk?` (signalled via a `WASM_SDK` make var) **skips the
-`scheme` target's Chez C kernel** in `build-racketcs`: for a cross target that
-step compiles the kernel (`ChezScheme/<m>/c/*.o`, incl. `ffi.c`), whose libffi
-headers come from the emsdk `wasm-deps` step -- and the SDK ships no kernel (it's
-a runtime/link input). The cross-compiler pieces it *does* need -- the
-boot/xpatch (host `bootquick`) and the `library-xpatch` CS-layer `.host-m`
-objects (`racket.so`/`cs-targets`, host scheme) -- don't need the kernel, so a
-cold from-scratch SDK build runs with **no emsdk and no `emcc` at all**. (The
-cold cross-root, lacking the binary-only catalog, currently compiles the full
-source dep set incl. doc packages, so it's fatter than the runtime's stripped
-tree -- a future optimization could run the binary catalog first.)
+Production path: `build-em-content!` runs `bin/zuo . em-content` in
+`.work/build`, which builds the cross-compiler and compiles the main collections,
+stopping before the link. `package-cross-sdk` then collects the pieces and
+`.work/base-share`.
 
 **Consuming the SDK** -- `racket build/main.rkt cross-install --sdk <dir>
 --share-data <runtime/share.data> --dest <out> [--racket <p>] [--local <dir>]...
@@ -683,7 +510,7 @@ tree -- a future optimization could run the binary catalog first.)
 name, and/or local source dirs via `--local`) and **cross-compiles** them for
 `tpb32l` with the SDK's retarget files -- a same-version host racket, **no emsdk
 and no clone** -- folding their `tpb32l` `.zo` (plus sources and an updated
-`/share/links.rktd`) into a runtime's `share.data`, writing a fresh
+`/racket/share/links.rktd`) into a runtime's `share.data`, writing a fresh
 `share.data`/`share.data.js` into `<out>`. This is the path `build`'s package
 layer dogfoods (`ensure-app-payload!`); the IDE's full 63-package closure
 (draw/pict/datalog + the local `web-repl`) is cross-installed this way and boots.
@@ -706,10 +533,7 @@ set count as already installed** so only the app's *delta* is fetched + compiled
 `collects` stays on the **host racket** (host-form expansion). Setting only the
 config etc-dir is *not* enough -- `find-pkgs-dir` then still resolves to the host's
 `share/pkgs` and the whole base closure reinstalls; `pkgs-dir`/`links-file` are what
-redirect it. The cross-root's links reference base pkgs as `(static-root (up up
-#"pkgs" X))`, resolving to `<sdk>/pkgs` (a sibling of cross-root), so the SDK
-**ships the in-tree `pkgs/`** (`cross-sdk-layout`); without it those links fail and
-the base reinstalls. `lib-dir`'s `system.rktd` makes the cross target `tpb32l`
+redirect it. `lib-dir`'s `system.rktd` makes the cross target `tpb32l`
 (without it the compile silently emits *host* bytecode); the running host racket
 keeps its own machine identity regardless.
 
@@ -733,584 +557,19 @@ lacks the `starter-sh` template); the consume tolerates *only* that signature
 verification catches any real compile failure. The `hostzo`/`xtgt` shadows persist
 per-SDK (`consume-work-cache`) so a repeat consume only compiles the new packages.
 
-`wasm-setup` (a `cs/c/build.zuo` target) assembles the cross-compiler
-xpatch (`compile-xpatch.tpb32l`/`library-xpatch.tpb32l`, via the shared
-`assemble-cross-xpatch`) and calls the existing cross `setup`
-(`run-raco-setup` with `--cross-compiler tpb32l`). In cross mode that
-runs the host `RACKET=` as both driver and `--cross-server` and never
-needs the (absent) wasm `racketcs`. `RACKET=` must be the **same Racket
-version as the tree** being built, since it loads the version-stamped
-xpatch.
-
-Prerequisites it does **not** do for you: source the emsdk first
-(`emconfigure`/`emcc` on `PATH`); pass a native threaded host Chez
-as `SCHEME=<scheme>` (the cross-compiler host -- see stage 0); and pass a
-same-version host Racket as `RACKET=<racket>` (the `raco setup`
-cross-server). The native library deps (libffi always, plus `WASM_DEPS`)
-are built automatically by the `wasm-deps` target -- see "Native library
-deps" below.
-
-`make wasm` is now the only build path. The earlier per-stage
-`wasm-shell/*.sh` scripts (and the `wasm-shell/build.zuo` orchestrator)
-have been removed, and `wasm-shell/` itself is gone from the delta: the
-emcc link-time JS glue (`wasmfs-stdin.js`, `wasmfs-console.js`, `node-tty.js`,
-`node-locate-file.js`, `node-load-share.js`) lives repo-side in
-`runtime-glue/` alongside the host-side glue, passed to the link via the
-`RUNTIME_GLUE_DIR` make var (the orchestrator sets it; a manual
-`make wasm` must pass `RUNTIME_GLUE_DIR=<racket-wasm>/runtime-glue`).
-The page surface lives in `apps/ide/public/`, and the WASM test/bench
-scripts in `test/node/` (`run-tests.sh`, `perf-bench.rktl`,
-`draw-stack-test.rkt`). The stage descriptions below document what
-`make wasm` does internally, stage by stage.
-
-### How the stock cross build works (configure-driven)
-
-`make wasm` drives the *stock* build system (`configure` + the `cs/c`
-`build.zuo`) to cross-compile the runtime directly under `build/cs/c`.
-The mechanism:
-
-- **`CONFIGURE_WRAPPER=emconfigure`** -- a new make/zuo variable
-  (top-level `Makefile`, threaded through `main.zuo` into
-  `configured-targets-at` in `racket/src/lib.zuo`). When set, every
-  `configure` the build runs is wrapped (`emconfigure ./configure ...`).
-  Because the C compiles/links read `CC`/`AR`/`LDFLAGS`/`LIBS` out of the
-  configure-generated Makefile, recording `CC=emcc` there makes all
-  downstream `c-compile`/`c-link` (rktio, the Chez kernel, the final
-  link) use `emcc` automatically -- no `emmake` needed, since zuo replaces
-  `make` for the inner build. The wrapper is applied to both the `cs/c`
-  configure and the rktio configure (`setup-rktio` passes it through).
-  Source the emsdk (`source <emsdk>/emsdk_env.sh`) before `make` so
-  `emconfigure`/`emcc` are on `PATH`.
-
-- **Configure flags.** Drive the stock build with
-  ```sh
-  make CONFIGURE_WRAPPER=emconfigure \
-       SCHEME=<native-threaded-host-scheme> \
-       CS_CROSS_SUFFIX=-cross \
-       SETUP_MACHINE_FLAGS="-MCR `pwd`/build/zo:" \
-       CONFIGURE_ARGS="--enable-pb --enable-mach=tpb32l --enable-crossany \
-                       --host=wasm32-unknown-emscripten"
-  ```
-  `--host=wasm32-unknown-emscripten` is what makes configure cross
-  (`build_os != host_os`), sets the new `EMSCRIPTEN=t` marker, and (with
-  the wrapper) triggers the emcc toolchain. `--enable-mach=tpb32l` is
-  required because `wasm32` is not a recognized host CPU, so without it
-  configure bails with "Platform is not supported natively"; it names the
-  target machine explicitly. **`--enable-pb` is also required**: the
-  `enable_pb` block is what sets `SCHEME_LIBFFI=yes` (the kernel's libffi
-  path that Racket uses to reach rktio) and `PBCHUNK_MODE=pbchunk`.
-  Reaching `tpb32l` via `--enable-mach` *alone* silently yields
-  `SCHEME_LIBFFI=no` + `PBCHUNK_MODE=plain` -- a runtime that can't do
-  I/O and a boot with no pbchunk. (`PLT_CS_MACHINE_TYPE` is no longer
-  gated on `enable_pb` -- see the patches list -- so that one is set for
-  any pb target regardless.)
-
-- **The CS build stops at the boot images.** For an `EMSCRIPTEN=t`
-  target, `cs/c/build.zuo` skips the native `racketcs`/`gracketcs`
-  executables and the `embed-boot` step (boot images are
-  `--preload-file`'d into MEMFS at the emcc link, not embedded), stopping
-  at `racket.boot` + the `{petite,scheme,racket}-pbchunk.boot` images and
-  the 30 pbchunk C sources under `build/cs/c/`. Drive it as
-  `cd racket/src/build/cs/c && bin/zuo . build` (not `make in-place`,
-  whose install/`raco setup` steps still expect a native `racketcs`).
-
-What is **not** yet folded in (still needs new work):
-
-1. **The Chez kernel's emscripten config.** `cs/c/build.zuo`'s `scheme`
-   target synthesizes an empty `Mf-config` and never runs ChezScheme's
-   `./configure --emscripten --pbarch --threads --enable-libffi` (the em
-   kernel stage, §5). The stock `libkernel.a` therefore gets
-   `CC=emcc` but not the emscripten cflags / pb-arch selection /
-   libffi-closure `mdlinkflags`. This is the gating prerequisite for a
-   real emcc link.
-2. ~~WASM **libffi**~~ **(done)** -- libffi is now built automatically by
-   the `wasm-deps` target (see "Native library deps" below); it always
-   runs first, so `add-scheme-kernel-config`'s `-I`/`-L` into the libffi
-   install is satisfied without a separate manual step. The `-I`/`-L`
-   paths into `build-libffi-em/install` remain (the recipe builds there)
-   but are no longer a hardcode pending other work.
-3. ~~The **recipe deps**~~ **(done)** -- the recipe driver
-   (repo-side `wasm-deps/`, via `WASM_DEPS_SRC_DIR`) is folded in as the
-   `wasm-deps` zuo
-   target; `WASM_DEPS="<libs>"` selects which to build (or `draw` for the
-   full cairo/pango stack), `boot.o` is compiled with
-   `-DRACKET_EXTRA_FOREIGN_INC` so `wasm_deps.inc` registrations apply,
-   and the `wasm` link splices `.wasm-deps-linkflags.txt` +
-   `wasm_deps_uflags.txt`. See "Native library deps" below.
-4. **Trimming the preloaded collects.** Target `.zo` are now produced
-   in-tree: the `wasm-setup` target runs the cross `raco setup`
-   (`--cross-compiler tpb32l`) so `racket/collects/**/compiled/tpb32l/`
-   is populated before the link preloads `collects`. What is still not
-   folded in is the *trimmed* cross-root `collects/etc/share` (the
-   cross-root collections stage, §6) -- `make wasm` currently preloads the
-   **full** source `collects` (now including the `compiled/tpb32l` .zo),
-   which is large.
-5. ~~The **emcc link target**~~ **(done)** -- the `wasm` target in
-   `cs/c/build.zuo` compiles `main_em.o` + `init_rktio.o` (reusing the
-   already-built `boot.o` and pbchunk objects) and emcc-links against the
-   in-tree `libkernel.a`/`liblz4.a`/`librktio.a` + the recipe-dep libffi,
-   preloading the pbchunk boots and the source `collects`/`etc`. `boot.o`
-   is compiled with `-DRACKET_EXTRA_FOREIGN_INC="wasm_extras.inc"` (so the
-   libm + recipe-dep `wasm_deps.inc` symbols register), the recipe-dep
-   link flags are spliced in (item 3), and the `wasm_*.c` primitives
-   (`wasm_http`/`wasm_canvas`/`wasm_dom` entry points + `wasm_stubs`, which
-   stubs the libc functions the deps reference -- `getprogname`,
-   `copy_file_range`, `res_query`, `pthread_setname_np`, ...) are compiled
-   and linked. It emits **both** the §5 **node** link
-   (`racket.{js,wasm,data}`) and the **browser** `racket-web.*` variant
-   with its shell JS + staged page assets. Still missing: the trimmed
-   cross-root collects (item 4, so it currently preloads the full source
-   tree). Whether it actually boots also depends on item 1 (the kernel's
-   full emscripten config / `mdlinkflags`).
-
-### 0. Build the native host Chez (only if missing)
-
-Part of `make wasm` (stage 0). The boot and `racket.boot`
-stages run a native **threaded** host Chez as the cross-compiler. If one
-already exists -- from a prior `make cs`
-(`racket/src/build/cs/c/ChezScheme/<mach>/`) or a prior run of this stage
-(`racket/src/ChezScheme/<mach>/`) -- it is reused. Otherwise it is built
-standalone, the same way the "Solo Chez Build" CI does:
-
-```sh
-cd racket/src/ChezScheme
-./configure --threads      # auto-detects the native threaded machine
-make                       # bootstraps via the committed boot/pb files
-```
-
-This works without `make fetch-pb` because the pb boot files are committed
-under `racket/src/ChezScheme/boot/pb/` and `enableFrompb=yes` is the
-configure default, so a native `./configure` arranges to "create boot
-files via pb". Threaded is required (`t<arch>`): the cross-compiler is
-generated from a threaded host so cp0 doesn't trip on `thread.sls` (see
-§3). The same host-Chez detector is shared here and by stages 3-4.
-
-### 1. Cross-compile rktio for WebAssembly
-
-`make wasm` stage 1. The equivalent manual steps:
-
-```sh
-cd racket/src/rktio
-mkdir -p build-em && cd build-em
-source $EMSDK/emsdk_env.sh
-emconfigure ../configure --host=wasm32-unknown-emscripten --disable-pthread
-emmake make librktio.a
-mv '@HIDE_NOT_STANDALONE@librktio.a' librktio.a   # configure leaves an
-                                                  # unsubstituted token
-                                                  # in the archive name
-                                                  # for standalone builds
-```
-
-This uses the `__EMSCRIPTEN__` branch added to `rktio_platform.h`
-(commit `1a2130c981`); no further patches are needed. The archive is
-~388 KB.
-
-The `cd build-em` before `../configure` matters: it makes `../configure`
-resolve to rktio's own autoconf script. Running `../configure` from
-`racket/src/rktio` instead invokes the top-level `racket/src/configure`,
-which recurses into `cs/c/configure` and dies with "Platform is not
-supported natively by Racket CS"; adding `--enable-mach=tpb32l` to escape
-that then lands in `cs/c/configure`, which demands a WASM libffi rktio
-never links. rktio's configure has neither a machine-type option nor a
-libffi check, so either error means the wrong configure is running.
-
-### 2. Native library deps (libffi + the Cairo/Pango stack)
-
-Cross-compiled native libraries are built by a recipe driver that lives
-**repo-side**, in racket-wasm's `wasm-deps/` (not in the clone); the
-**`wasm-deps` zuo target** (`cs/c/build.zuo`) reads its location from the
-`WASM_DEPS_SRC_DIR` make var (the orchestrator sets it) and `main.zuo`
-runs the target before the kernel `build` (the Chez kernel's `ffi.c`
-needs libffi's headers). Drive it via make:
-
-```sh
-make wasm SCHEME=... RACKET=... \
-     WASM_DEPS_SRC_DIR=<racket-wasm>/wasm-deps ...  # libffi only (default)
-make wasm WASM_DEPS="draw" ...                      # + the cairo/pango stack
-```
-
-`WASM_DEPS` is a space-separated list of recipe names from
-`wasm-deps/deps/`, plus the group alias **`draw`** which expands to the
-full `racket/draw` stack (`libpng pixman freetype pcre2 expat glib
-libjpeg-turbo fontconfig cairo harfbuzz pango`, in build-leaf→root order;
-fontconfig must precede cairo, harfbuzz must precede pango). **libffi is
-always built first**, regardless of `WASM_DEPS`. The make var threads
-through `main.zuo` (`build-base`'s `vars`) into `cs/c/build.zuo`'s
-`(lookup 'WASM_DEPS)`.
-
-Each `deps/<name>.sh` is a shell file that sets a handful of `DEP_*`
-variables (source URL + sha256, configure args, archive name, link
-flags, optional list of C symbols to register with `Sforeign_symbol`);
-`deps.sh` provides the shared fetch / configure / `emmake` / cache logic,
-and `symgen.sh` emits `wasm_deps.inc` (the `Sforeign_symbol`
-registrations, `#include`d by `wasm_extras.inc` when `boot.o` is compiled
-with `-DRACKET_EXTRA_FOREIGN_INC`) + `wasm_deps_uflags.txt` (`-Wl,-u`
-flags so wasm-ld retains symbols nothing else references). Tarballs land
-in `racket/src/.wasm-cache/` and builds in `racket/src/build-<name>-em/`
-(a cache *outside* `build/`, so `make clean` of the build dir doesn't
-discard them).
-
-`build-deps.sh --src <racket/src> --out <dir> --deps "<list>"` writes its
-three artifacts (`wasm_deps.inc`, `wasm_deps_uflags.txt`, and the
-resolved `-L`/`-l` flags in final link order as
-`.wasm-deps-linkflags.txt`) into `--out`, which the `wasm-deps` target
-points at `build/cs/c/wasm-deps/`. The `boot.o` compile and the `wasm`
-link read those files back rather than re-running the recipe loop. The
-driver is incremental (per-dep state cache), so re-running is cheap.
-
-(The recipe *sources* live repo-side under `wasm-deps/`; only the
-*outputs* land in the clone's `build/cs/c/wasm-deps/`. The `wasm-deps`
-target runs them automatically before the kernel build, since `ffi.c`
-needs libffi's headers. The recipes are part of the build key -- editing
-one invalidates cached runtimes, like any delta edit.)
-
-A clean-up gotcha that bit once: meson-based recipes (glib, pango) leave
-nested *git checkouts* under `src/subprojects/` (meson wrap). `git clean`
-with a single `-f` refuses to delete untracked dirs that contain a git
-repo, so a sync used to leave a gutted `build-<dep>-em/src/` behind --
-and `wasm_dep_fetch` skips re-extracting when `src/` exists, so the next
-build died at the dep's configure with "no meson.build". `sync` therefore
-cleans with `-ffdx` (double `-f`), which removes nested repos too.
-
-Recipe schema in brief:
-
-```sh
-DEP_NAME=libffi
-DEP_VERSION=3.5.2
-DEP_SOURCE_URL=https://...libffi-3.5.2.tar.gz   # omit for libs Emscripten
-DEP_SOURCE_SHA256=...                            #   already bundles (USE_FOO=1)
-DEP_BUILD_SYSTEM=autotools             # or "meson" (cmake: not yet)
-DEP_BUILD_ARGS=(--enable-static --disable-shared ...)   # autotools style
-                                                        # OR -Dfoo=bar (meson)
-DEP_INSTALL_LIB=libffi.a
-DEP_LINK_FLAGS=(-lffi)
-DEP_SYMBOLS_MODE=explicit              # or "scrape" or "none"
-DEP_SYMBOLS=(cairo_create cairo_destroy ...)
-```
-
-Meson recipes use `wasm-deps/wasm-emscripten.cross` as their
-cross-compilation file (emcc/em++/emar wrappers; `system='emscripten'`;
-`-pthread` + `USE_ZLIB=1` propagated to all c/cpp args + link args).
-`PKG_CONFIG_PATH` is accumulated as each dep installs, so later
-configure/meson steps can find earlier deps via `.pc` files (Cairo finds
-pixman this way).
-
-If the dep's headers are *not* among boot.c's includes, the generated
-`extern void name();` blocks in `wasm_deps.inc` are sufficient — the
-cast to `(void *)` discards the unspecified function type. If a recipe
-is for a library whose headers boot.c does include, register those
-symbols by hand in `wasm_extras.inc` instead and leave the recipe's
-symbol list empty.
-
-### 3. Generate tpb32l boot files and cross-compiler `xpatch`
-
-The Racket `thread` layer uses `make-pthread-parameter`, so the target
-must be a **threaded** pb variant: `tpb32l`. The cross-compiler is
-generated from the native threaded host Chez (`tarm64osx` or whatever the
-host machine type is) -- from §0, whether that came from `make cs` or the
-stage-0 bootstrap -- *not* from a basic-pb host scheme, which trips
-Chez's cp0 optimizer with `unexpected context ... call
-current-thread/in-racket` on `thread.sls`.
-
-`make wasm` stage 3 (locates the host Chez and skips the `pb-host`
-rebuild if present). The equivalent manual steps:
-
-```sh
-cd racket/src/ChezScheme
-# A native basic-pb host workarea, needed only to invoke bootquick:
-./configure --pb --workarea=pb-host && make
-# Cross-build pb32l boot files and the xpatch using the native threaded
-# host scheme (from §0; path as detected by find_host_scheme):
-bin/zuo pb-host bootquick \
-  --host-scheme <native-threaded-scheme> \
-  tpb32l
-```
-
-This produces `racket/src/ChezScheme/xc-tpb32l/boot/tpb32l/{petite,scheme}.boot`
-and `xc-tpb32l/s/xpatch`.  Copy the boot files into the place where
-Chez's `--emscripten` configure expects them:
-
-```sh
-mkdir -p boot/tpb32l
-cp xc-tpb32l/boot/tpb32l/petite.boot boot/tpb32l/
-cp xc-tpb32l/boot/tpb32l/scheme.boot boot/tpb32l/
-```
-
-### 4. Cross-build `racket.boot` for the tpb32l target
-
-The Racket CS build needs to be told the host machine type is the
-existing native tarm64osx (so it can run the compiler) but the target
-machine type is tpb32l (so the produced `racket.boot` matches what
-Chez Emscripten will load). `cs/c/configure --enable-pb
---enable-target=tpb32l` expresses exactly that split: it auto-detects
-the native host `MACH` and keeps `TARGET_MACH`/`KERNEL_TARGET_MACH` at
-the requested pb machine. (Earlier this clobbered an explicit pb target
-with the host-derived pb name, so the build passed
-`--enable-mach=tpb32l` and then sed-rewrote `MACH` back to the host in
-the generated Makefile. `cs/c/configure` now honors the explicit pb
-target -- see the upstream-patches list -- so neither workaround is
-needed.)
-
-`make wasm` stage 4 (depends on §3's xpatch; defaults `XCODE_FFI` to the
-macOS SDK's `ffi.h` via `xcrun`, override the env var elsewhere). The
-equivalent manual steps:
-
-```sh
-cd racket/src
-mkdir -p build-cs-tpb32l && cd build-cs-tpb32l
-CPPFLAGS="-I$XCODE_FFI" ../cs/c/configure \
-  --enable-pb --enable-target=tpb32l \
-  # --disable-pbchunk \
-  --enable-scheme=<native-threaded-scheme>   # the §0 host Chez executable
-# (Adjust XCODE_FFI / CPPFLAGS for your platform's libffi headers.)
-# Yields MACH=<native host>, TARGET_MACH=tpb32l -- no Makefile sed.
-# `--enable-scheme=<exe>` (configure's SCHEME= cross path) works for a
-# host Chez in either layout; stage 4 passes the detected host path.
-
-# Make the cross-compile xpatch visible where build.zuo looks for it:
-mkdir -p ChezScheme/xc-tpb32l/s
-cp ../ChezScheme/xc-tpb32l/s/xpatch ChezScheme/xc-tpb32l/s/xpatch
-
-# bin/zuo is a Makefile target (compiles zuo/zuo.c). A fresh workarea
-# has none, so build it before driving the boot build:
-make bin/zuo
-
-# Build the Chez tpb32l kernel + boot files first. racket-pbchunk.boot
-# consumes ChezScheme/tpb32l/boot/tpb32l/{petite,scheme}.boot as plain
-# inputs; they have no build rule of their own (the `scheme` target
-# produces them as a side effect via bootquick --xpatch), so a fresh
-# workarea that jumps straight to racket-pbchunk.boot dies with
-#   missing input file: "ChezScheme/tpb32l/boot/tpb32l/petite.boot".
-bin/zuo . scheme
-bin/zuo . racket-pbchunk.boot
-```
-
-The `racket-pbchunk.boot` zuo target builds all the CS layers --
-chezpart, rumble, thread, io, regexp, schemify, linklet, expander,
-main -- writes `racket.boot` (~4.3 MB), and runs the
-`to-pbchunk.ss` script to produce `petite-pbchunk.boot`,
-`scheme-pbchunk.boot`, `racket-pbchunk.boot`, and the 30 pbchunk C
-sources (`{petite,scheme,racket}{0..9}.c`) in the workarea root.
-
-(`make` would do the same and then try to build the host `racketcs`
-executable from those boot files; on a cross-build that fails in
-`embed-boot.rkt` with `relative-path?: not a path string: ""`
-because the host-runtime variables aren't set. The pbchunk target
-stops cleanly before that step.)
-
-### 5. Build Chez Emscripten for tpb32l with libffi and the rktio link
-
-Once everything above (rktio, libffi, host pb, `racket.boot`) exists, the
-whole compile-and-link of the WASM runtime is performed by `make wasm`'s
-final stages: the `wasm` target (re)compiles `main_em.o`, `boot.o`,
-`init_rktio.o`, and (on first run) the 30 pbchunk objects, then links
-**both** `racket.{js,wasm,data}` (node) and `racket-web.{js,wasm,data}`
-(browser) and stages the page assets. The rest of this section explains
-what that stage runs and why, so the recipe can be reproduced or modified
-by hand.
-
-The Chez Emscripten workarea has to be configured once before the kernel
-can be linked. The setup half below -- build the WASM libffi, configure
-the workarea, patch `mdlinkflags`, and build `libkernel.a` -- is the em
-kernel stage (it builds libffi so `configure --enable-libffi` is
-satisfied). The manual steps:
-
-```sh
-cd racket/src/ChezScheme
-source $EMSDK/emsdk_env.sh
-
-CPPFLAGS="-I$PWD/../build-libffi-em/install/include" \
-LDFLAGS="-L$PWD/../build-libffi-em/install/lib" \
-./configure --emscripten --pbarch --threads --enable-libffi \
-            --workarea=em-tpb32l \
-            --emboot=$PWD/../build-cs-tpb32l/racket.boot
-
-# The `em)` mdlinkflags case in ChezScheme/configure already emits the
-# libffi-closure flags (addFunction/removeFunction exports +
-# -sALLOW_TABLE_GROWTH=1), so Mf-config needs no post-configure edit.
-# (This used to be an awk patch here; see the upstream-patches list.)
-```
-
-Then build the rktio-init object and the kernel with `CUSTOM_INIT`:
-
-```sh
-emcc -DPORTABLE_BYTECODE \
-     -I ../rktio -I ../rktio/build-em \
-     -I em-tpb32l/boot/tpb32l -I em-tpb32l/c -I c/ -I em-tpb32l/lz4/lib \
-     -O2 -pthread -s USE_ZLIB=1 \
-     -o em-tpb32l/boot/tpb32l/init_rktio.o -c c/init_rktio.c
-
-emcc -DPORTABLE_BYTECODE \
-     -DCUSTOM_INIT=init_rktio_symbols -include c/init_rktio.h \
-     -I ../build-libffi-em/install/include \
-     -I em-tpb32l/boot/tpb32l -I em-tpb32l/c -I c/ -I em-tpb32l/lz4/lib \
-     -O2 -pthread -s USE_ZLIB=1 \
-     -Wpointer-arith -Wall -Wextra -Wno-implicit-fallthrough \
-     -o em-tpb32l/boot/tpb32l/main.o -c c/main.c
-```
-
-For the Racket-on-WASM target, compile the Emscripten entry point
-`../cs/c/main_em.c` instead of Chez's `c/main.c`, plus `../cs/c/boot.c`
-(which provides `racket_boot`). Both need Racket's `boot.h` on the
-include path. Compile `boot.c` with `-DPBCHUNK_REGISTER` so that it
-registers the pbchunk C functions (see the pbchunk subsection below);
-without that define the chunked boot files reference chunks that are
-never installed:
-
-```sh
-emcc -DPORTABLE_BYTECODE \
-     -I ../cs/c \
-     -I em-tpb32l/boot/tpb32l -I em-tpb32l/c -I c/ \
-     -O2 -pthread -s USE_ZLIB=1 \
-     -Wall -Wextra \
-     -o em-tpb32l/boot/tpb32l/main_em.o -c ../cs/c/main_em.c
-
-emcc -DPORTABLE_BYTECODE -DPBCHUNK_REGISTER \
-     -I ../cs/c -I ../rktio -I ../rktio/build-em \
-     -I em-tpb32l/boot/tpb32l -I em-tpb32l/c -I c/ \
-     -O2 -pthread -s USE_ZLIB=1 \
-     -o em-tpb32l/boot/tpb32l/boot.o -c ../cs/c/boot.c
-```
-
-#### pbchunk: compile the boot chunks to WASM (large boot-time win)
-
-The pb interpreter executes the boot images instruction-by-instruction,
-which dominates the (multi-minute) startup. "pbchunk" turns hot
-bytecode sequences into C functions; the cross-build in §4 already
-generated them in `../build-cs-tpb32l/`:
-
-- `petite-pbchunk.boot`, `scheme-pbchunk.boot`, `racket-pbchunk.boot`
-  — the chunked boot images (the racket one is ~16 MB vs. the plain
-  4.3 MB), with chunk *references* embedded in the bytecode.
-- `petite0.c … petite9.c`, `scheme0.c … scheme9.c`,
-  `racket0.c … racket9.c` — 30 generated C files holding the chunk
-  functions. (The matching `.o` files there are host-native Mach-O and
-  cannot be reused; recompile the `.c` with emcc.)
-
-All three boots share **one global chunk index space** (e.g. the racket
-chunks occupy indices ~14067–22867), so the chunked `racket.boot`
-assumes petite and scheme were chunked too. Use all three chunked
-boots together — do not mix a chunked racket boot with plain
-petite/scheme. `boot.c`'s `register_pbchunks()` likewise registers all
-30, which is why `-DPBCHUNK_REGISTER` is all-or-nothing.
-
-Recompile the 30 chunk sources with emcc:
-
-```sh
-for b in petite scheme racket; do
-  for i in 0 1 2 3 4 5 6 7 8 9; do
-    emcc -DPORTABLE_BYTECODE \
-         -I em-tpb32l/boot/tpb32l -I em-tpb32l/c -I c/ \
-         -O2 -pthread -s USE_ZLIB=1 \
-         -o em-tpb32l/boot/tpb32l/$b$i.o \
-         -c ../build-cs-tpb32l/$b$i.c
-  done
-done
-```
-
-Finally link everything, including `librktio.a` and `-lffi`:
-
-```sh
-emcc -O2 -pthread -s USE_ZLIB=1 \
-     -o em-tpb32l/bin/tpb32l/racket.html \
-     em-tpb32l/boot/tpb32l/main_em.o \
-     em-tpb32l/boot/tpb32l/boot.o \
-     em-tpb32l/boot/tpb32l/init_rktio.o \
-     em-tpb32l/boot/tpb32l/{petite,scheme,racket}{0,1,2,3,4,5,6,7,8,9}.o \
-     em-tpb32l/boot/tpb32l/libkernel.a \
-     em-tpb32l/lz4/lib/liblz4.a \
-     ../rktio/build-em/librktio.a \
-     -L ../build-libffi-em/install/lib \
-     --extern-pre-js runtime-glue/node-locate-file.js \
-     --post-js runtime-glue/node-tty.js \
-     --preload-file ../build-cs-tpb32l/petite-pbchunk.boot@petite.boot \
-     --preload-file ../build-cs-tpb32l/scheme-pbchunk.boot@scheme.boot \
-     --preload-file ../build-cs-tpb32l/racket-pbchunk.boot@racket.boot \
-    --preload-file ../../collects@/collects \
-    --preload-file ../../etc@/etc \
-     -s EXIT_RUNTIME=1 -s ALLOW_MEMORY_GROWTH=1 \
-     -sEXPORTED_FUNCTIONS=_malloc,_free,_main,_setThrew,_memcpy,_memset \
-     -sEXPORTED_RUNTIME_METHODS=getValue,setValue,UTF8ToString,stringToUTF8,addFunction,removeFunction \
-     -sALLOW_TABLE_GROWTH=1 \
-     -lffi
-```
-
-`runtime-glue/node-tty.js` is the node analogue of the browser's
-ring-backed stdin (`wasmfs-stdin.js`): it
-overrides Emscripten's default TTY `get_char` to do a real `fs.readSync`
-on node's stdin and return `undefined` (EAGAIN) on a would-block rather
-than letting the default path leak EAGAIN out as EIO (errno 29). Without
-it, `node racket.js` with a non-blocking stdin (e.g. `child_process.spawn`,
-or any non-piped invocation) loops on `error reading from stream port`.
-
-`runtime-glue/node-locate-file.js` fixes data-file resolution under node so
-that `node path/to/racket.js` works from any directory, not just from
-inside the build dir. The trap: Emscripten's internal `locateFile(path)`
-resolves against `scriptDirectory` (the dir of `racket.js`), which is why
-`racket.wasm` always loads -- but the `--preload-file` data loader does
-**not** go through it. It reads `Module["locateFile"]` directly and, when
-that hook is unset, falls back to the bare relative string `"racket.data"`,
-which `fs.readFileSync` resolves against the *process CWD*. So a plain
-`echo ... | node racket/src/build/cs/c/wasm/racket.js` dies with
-`ENOENT: ... open 'racket.data'`. The shim defines `Module["locateFile"]`
-to join relative names onto the script's `__dirname` under node.
-
-It must be linked with **`--extern-pre-js`, not `--pre-js`**: the
-data-package loader runs `loadPackage()` synchronously at parse time,
-*before* the point where emcc splices ordinary `--pre-js` content (the
-loader sits near the top of the file; `--pre-js` lands much later). Only
-`--extern-pre-js` is concatenated ahead of both the `var Module`
-declaration and the loader, so the hook is in place when the loader reads
-it. The shim relies on `var Module` being hoisted into the same top-level
-scope, which holds for the non-MODULARIZE node build. It is a no-op on the
-browser surface (no node `process`).
-
-### 6. Run
-
-```sh
-cd em-tpb32l/bin/tpb32l
-echo '(+ 1 2)' | node racket.js
-```
-
-With `main_em.c` linked in, you will see Chez's Petite banner print,
-then `racket.boot` begin loading, then a long sequence of libffi calls
-into rktio succeed, and the boot-arguments struct is now populated so
-startup proceeds past the old `expected ... to start` error.
-
-With pbchunk wired in (below), boot is fast: `echo '(+ 4 2)' | node
-racket.js` returns `6` in **~2 seconds** wall time (down from ~5
-minutes of pure interpretation), e.g.:
-
-```
-$ /usr/bin/time -p node racket.js <<< '(+ 4 2)'
-Welcome to Racket v9.2.0.5 [cs].
-> 6
-real 1.82
-```
-
-`boot.c` also has `RACKET_BOOT_TIMING`-gated `[boot-timing]` checkpoints
-around the heap-build and Racket-startup phases. These work for the
-**native** CS build, but note that **under node/Emscripten `getenv`
-does not see `process.env` by default**, so the checkpoints stay silent
-there unless the environment is forwarded into the Emscripten runtime
-(e.g. a `preRun` that populates `ENV`). Given the ~2s boot, per-phase
-profiling is no longer needed.
-
 ### Browser shell
 
 The browser shell is a
 **shared runtime + per-surface host** design: one
-`racket-web.{js,wasm,data}` binary backs every browser surface. Today
+`racket-web.{js,wasm}` binary backs every browser surface. Today
 there is one surface -- `index.html`/`ide.js`, the DrRacket-like IDE (see
 "IDE page" below) -- but the architecture is deliberately surface-
 agnostic (future doc widgets / embeds / canvas GUIs are just another
 HTML+JS pair that drives the same worker with a different init
 payload).
 
-It needs a **separate, browser-specific build** of the runtime,
-because the node `racket.js` runs `main()` on the calling thread: in a
-browser that would be the page's main thread, and Racket's blocking
-REPL stdin read would freeze the event loop.
+It is a separate link from the node `racket.js` because it uses WASMFS (for OPFS)
+and exports the ring buffers that connect the runtime to a page.
 
 #### Per-surface init protocol
 
@@ -1341,126 +600,44 @@ files an earlier run wrote and closed, with no opt-in flag and no
 save-on-exit `FS.syncfs`. (Mount is fail-soft: an in-memory `/home/web_user`
 if OPFS is unavailable / single-tab-locked, emscripten #24648.)
 
-The rings (`wasm_shell_io.c`) and the console glue (`wasmfs-stdin.js`,
-`wasmfs-console.js`) stay surface-agnostic.
+#### Threads and console I/O
 
-The page therefore hosts the runtime in a dedicated Web Worker it
-spawns itself (`shell-worker.js`); `main()` runs on that worker's own
-thread, free to block on stdin, while the page stays responsive. The
-two threads exchange console bytes through ring buffers in the
-module's *shared* linear memory (`-pthread` makes
-`WebAssembly.Memory({shared:true})`, even though Racket never spawns
-pthreads of its own):
+There are three kinds of threads:
 
-- `racket/src/cs/c/wasm_shell_io.c` reserves the rings in the shared
-  heap and exports their addresses.
-- The WASMFS console glue replaces the old `TTY`-ops override (WASMFS
-  has no `TTY.stream_ops`). Both halves register **jsimpl devices** that
-  `racket_wasm_browser_fs_init` (`wasm_shell_io.c`) `dup2`s onto the std
-  fds; both are set up from C in `main()` -- on the proxied main pthread --
-  because WASMFS jsimpl device ops run on the *calling* thread against
-  per-thread `wasmFS$backends` JS state and are *not* proxied, so a device
-  must be created on the same pthread that later reads/writes it.
-  - **stdout/stderr** -- `runtime-glue/wasmfs-console.js` (`emcc
-    --js-library`) provides C-callable `rkt_console_setup`, which
-    registers a `/dev/console` char device pushing each byte into the
-    output ring with no newline buffering (so the REPL prompt `> ` appears
-    immediately; WASMFS's built-in `WritingStdFile` would otherwise
-    line-buffer until `\n` and hide it). `dup2`s fds 1/2 onto it.
-  - **stdin** -- `runtime-glue/wasmfs-stdin.js` (`emcc --js-library`)
-    provides C-callable `rkt_stdin_setup`. **It does NOT use the obvious
-    `_wasmfs_stdin_get_char` hook**: that hook lives in WASMFS's built-in
-    `StdinFile`, and rktio never calls its `read()`. rktio gates every
-    read on `poll(POLLIN)` (`rktio_fd.c` `do_poll_read_ready`), and WASMFS
-    `__syscall_poll` reports a non-regular fd readable only when
-    `getFile()->getSize() > 0` (`syscalls.cpp`) -- but `StdinFile::getSize()`
-    is hard-coded `0` and is not overridable, so poll never fired, the read
-    never ran, and the hook was dead (the REPL printed its prompt and hung).
-    Instead we register our *own* jsimpl backend whose `read()` blocks on
-    the input ring with `Atomics.wait` (legal on the worker; sets
-    `shell_io_state` to `1` while parked, `0` once input arrives, for the
-    page's "waiting for input" affordance), then `dup2` its node onto fd 0.
-    `wasmfs_create_file` masks the `S_IFCHR` type bit off the mode
-    (`doOpen: mode &= S_IALLUGO`), so the node is a **regular** file -- which
-    is exactly what we want: rktio fstats it, sees `S_ISREG`, sets
-    `RKTIO_OPEN_REGFILE`, and then *skips poll entirely* ("Reading regular
-    file never blocks") and issues a plain blocking `read()` that lands in
-    our ring handler. This re-homes the exact `shell-tty.js` `streamRead`
-    discipline onto a WASMFS device. (`getSize()` returns a constant `1` as
-    a belt-and-suspenders so a non-regular interpretation would still poll
-    readable; the read syscall does not clamp to it.)
-- `runtime-glue/shell-worker.js` is the worker bootstrap: it sets up
-  `self.Module`, `importScripts("./racket-web.js")` synchronously,
-  and on `onRuntimeInitialized` posts the shared `HEAPU8.buffer`
-  (a `SharedArrayBuffer`) plus the ring offsets back to the page.
-- `ide.js` runs on the page: it spawns the worker via
-  `new Worker("./shell-worker.js")`, receives the buffer/offsets,
-  polls the output ring each animation frame and writes typed lines
-  into the input ring followed by `Atomics.notify`.
+- the **page**, which runs `ide.js` and must never block;
+- the **shell worker** (`shell-worker.js`), which the page spawns. It loads
+  `racket-web.js`, so it is Emscripten's "main thread". It never runs Racket, and
+  it stays free to handle events: proxied calls, `pthread_create`, and the
+  console;
+- **pthread workers**, spawned by Emscripten, one of which runs Racket's `main`
+  (`-sPROXY_TO_PTHREAD`). Others are for places and helper threads.
 
-`make wasm`'s `wasm` target builds the browser runtime alongside the
-node one (it adds `wasm_shell_io.o`, the `--js-library wasmfs-stdin.js`
-+ `--js-library wasmfs-console.js` console glue, `-sWASMFS=1`, and the
-ring exports). It does **not** stage the page assets -- the worker glue
-`shell-worker.js` and the surface `ide.*` are copied into `dist/` from the repo
-by the orchestrator's `collect-outputs`, not from the clone (`serve.rkt` is
-repo-side glue run in place, not copied; see the runtime/surface split note near
-the top). The underlying link is
-(the example paths below predate the move to `build/cs/c/wasm/`, but the
-flags are what the `wasm` target emits):
+The page and the shell worker exchange console bytes through ring buffers in the
+module's shared memory, which `runtime-glue/c/wasm_shell_io.c` reserves. The shell
+worker implements upstream's console protocol on top of them:
 
-```sh
-emcc -O2 -pthread -s USE_ZLIB=1 \
-     -o em-tpb32l/bin/tpb32l/racket-web.html \
-     em-tpb32l/boot/tpb32l/main_em.o \
-     em-tpb32l/boot/tpb32l/boot.o \
-     em-tpb32l/boot/tpb32l/init_rktio.o \
-     em-tpb32l/boot/tpb32l/wasm_shell_io.o \
-     em-tpb32l/boot/tpb32l/{petite,scheme,racket}{0,1,2,3,4,5,6,7,8,9}.o \
-     em-tpb32l/boot/tpb32l/libkernel.a \
-     em-tpb32l/lz4/lib/liblz4.a \
-     ../rktio/build-em/librktio.a \
-     -L ../build-libffi-em/install/lib \
-     --js-library runtime-glue/wasmfs-stdin.js \
-     --js-library runtime-glue/wasmfs-console.js \
-     --preload-file ../build-cs-tpb32l/petite-pbchunk.boot@petite.boot \
-     --preload-file ../build-cs-tpb32l/scheme-pbchunk.boot@scheme.boot \
-     --preload-file ../build-cs-tpb32l/racket-pbchunk.boot@racket.boot \
-     --preload-file ../../collects@/collects \
-     --preload-file ../../etc@/etc \
-     --use-preload-cache \
-     -s EXIT_RUNTIME=1 -s ALLOW_MEMORY_GROWTH=1 \
-     -sEXPORTED_FUNCTIONS=_malloc,_free,_main,_setThrew,_memcpy,_memset,_shell_in_addr,_shell_in_cap,_shell_out_addr,_shell_out_cap,_shell_io_state_addr \
-     -sEXPORTED_RUNTIME_METHODS=getValue,setValue,UTF8ToString,stringToUTF8,addFunction,removeFunction,HEAPU8,HEAP32 \
-     -sALLOW_TABLE_GROWTH=1 \
-     -lffi
-```
+- `consoleRead` waits for the page to add input with `Atomics.waitAsync` (or by
+  polling where that's not available), and sets the io-state flag while it waits.
+- `consoleWrite` copies into the output ring. If the ring is full, it returns a
+  promise, and upstream's console support makes Racket wait on it, so a large
+  output isn't lost.
+- `print` and `printErr` also write to the output ring. They get output that
+  doesn't go through `consoleWrite`: C stdio, and output from a **place**, which
+  writes to a `dup` of descriptor 1 or 2. That path is line-buffered, so an
+  unterminated line from a place doesn't show up until its newline.
 
-`--use-preload-cache` is **browser-only** (it is in `browser-args`, not
-`node-args`, in `cs/c/build.zuo`). It makes the generated `.data` loader
-stash the preload package in IndexedDB keyed by package name + total
-size, so a returning browser reads the (large) boot/collects/etc
-payload from IDB instead of re-fetching `racket-web.data` over the
-network on every load. The cache self-invalidates when the package size
-changes, so a rebuild that alters the preload set transparently refreshes
-it. The node surface has no persistent IndexedDB to cache into, so the
-flag is omitted there. (The browser's *package* tree no longer rides in
-`racket-web.data` — it ships as a separate `share.data`/`share.data.js`
-that caches itself the same way; see "Packages as a separate data file".)
+The read never blocks Racket's scheduler, so other Racket threads keep running
+while a REPL waits for input. In the patched era, the read blocked the whole
+runtime, and WASMFS devices created from C replaced descriptors 0-2; neither is
+needed now.
 
-The base browser link historically omitted `-sPROXY_TO_PTHREAD`: an even
-earlier design used it so Emscripten spawned the runtime thread, but that ran
-the *filesystem* on the page's main thread (MEMFS is per-thread JS state),
-forcing `get_char` to be non-blocking and the runtime to busy-poll between
-keystrokes. By owning the worker ourselves, the FS and `main()` share a thread,
-the blocking stdin read truly parks on `Atomics.wait`, and the runtime idles at 0% CPU.
-**However, that thread-sharing is exactly what deadlocks GLib's font path**, so
-the browser link now *does* enable `-sPROXY_TO_PTHREAD` again -- but with the
-shell worker owned by us as the *proxy-pump* thread (not running Racket), and
-`mainScriptUrlOrBlob` pointing the pthread pool at `racket-web.js`. The FS now
-lives on the proxied pthread with `main()`, so the stdin read still blocks cleanly;
-the page main thread only pumps the proxy queue. See "Browser text: the GLib
-thread deadlock and its fix" for the full account.
+On `onRuntimeInitialized`, `shell-worker.js` posts the shared
+`HEAPU8.buffer` (a `SharedArrayBuffer`) plus the ring offsets to the page. The page
+polls the output ring on each animation frame, and writes typed lines into the
+input ring followed by `Atomics.notify`.
+
+`shell-worker.js` must set `Module.mainScriptUrlOrBlob`; see "Building on
+upstream's Emscripten support".
 
 Serve with **COOP/COEP headers** — `SharedArrayBuffer` is unavailable
 without cross-origin isolation, so a plain static server will not start
@@ -1589,10 +766,10 @@ reader does its own multi-line handling against the same ring.
 **Waiting-for-input affordance.** Because the program's `read-line` and
 the REPL's own prompt-read are the same fd, they are indistinguishable
 at the I/O layer -- there is no way to label one block "stdin" and the
-other "REPL". Instead a single honest signal covers both: `wasmfs-stdin.js`
-flips the `shell_io_state` flag (`wasm_shell_io.c`, exported as
+other "REPL". Instead a single honest signal covers both: `shell-worker.js`'s
+`consoleRead` sets the `shell_io_state` flag (`wasm_shell_io.c`, exported as
 `_shell_io_state_addr`, posted to the page as `stateBase`) to `1` while
-parked in `Atomics.wait` on the stdin ring, back to `0` once input is
+it waits for the stdin ring, and back to `0` once input is
 available. `ide.js` polls it each animation frame (`reflectIoState`) and,
 on a transition, highlights + focuses the input box with a "⌨ waiting for
 input" label (or dims it with "running…" while busy). The flag lives in
@@ -1648,32 +825,6 @@ matches the page rather than CM's defaults.
 
 Serve and visit `http://127.0.0.1:8123/`.
 
-### WIP: pre-generate `compiled/tpb32l`
-
-`make wasm` now does this for the whole collection tree: its `wasm-setup`
-stage runs the cross `raco setup` (`--cross-compiler tpb32l`, driven by
-the host `RACKET=`), populating `racket/collects/**/compiled/tpb32l/`
-before the link. The helper below predates that and remains useful for
-compiling a single collection in isolation (e.g. when iterating on one
-collection without a full `raco setup`).
-
-From the repository root:
-
-```sh
-./racket/bin/racket -c ./racket/src/precompile-target-compiled.rkt reader
-```
-
-That currently compiles the `reader` collection and writes output like
-`racket/collects/reader/lang/compiled/tpb32l/reader_rkt.zo` and its
-matching `.dep` file. The `-c` is currently important in this working
-tree: it prevents the host Racket process from loading stale
-host-side `compiled/` artifacts that were polluted during earlier
-cross-compilation experiments.
-
-The helper also accepts explicit collections, `--all`, `--target`, and
-`--build-dir`, but it should still be treated as experimental until it
-has been exercised on a broader set of collections.
-
 ## Running the Racket test suite
 
 `test/node/run-tests.sh` runs a slice of the
@@ -1682,39 +833,20 @@ checked-in Racket core tests (the `.rktl` files in
 `.rktl` is a flat script that expects to be `load`ed inside a session
 that already evaluated `testing.rktl`, so the script concatenates the
 two and pipes them through `node racket.js`, then greps for the per-test
-summary line. It runs against the orchestrator's clone (`.work/racket`)
-by default; set `RACKET_WASM_CLONE` to point at a different built tree.
+summary line. It runs `.work/runtime/racket.js` with the test files in
+`.work/racket` by default; set `RACKET_WASM_JS` and `RACKET_WASM_CLONE` to use
+others. Suites run in parallel (`JOBS`, default 4).
 
 ```sh
 test/node/run-tests.sh             # default slice
 test/node/run-tests.sh list hash   # by name
+JOBS=1 test/node/run-tests.sh      # one at a time
 ```
 
 The default slice covers `control` (delimited continuations / prompts),
 `contmark`, `generator`, `list`, `hash`, `string`, `bytes`, `for`,
 `number`, `fixnum`, `flonum`, `math`, `chaperone`, `error`, and
-`stxparam`. Results on tpb32l as of this writing:
-
-| suite | tests | result |
-|-------|------:|--------|
-| control     | 30 | pass |
-| contmark    | 677 | pass |
-| generator   | 60 | pass |
-| list        | 6,930 | pass |
-| hash        | 984 | pass |
-| string      | 3,295 | pass |
-| bytes       | 16 | pass |
-| for         | 522 | pass |
-| number      | 76,267 | **1 fail** -- `(random 4294967087 prng)` returns a value off by exactly 2^31; a 32-bit signed/unsigned interpretation in the large-range path that is specific to `tpb32l`. The 76,000+ other arithmetic tests, including `random` in its normal range, all pass. |
-| fixnum      | 104,970 | pass |
-| flonum      | 93,831 | pass |
-| math        | 717 | pass |
-| chaperone   | 33,974 | pass |
-| error       | 116 | pass |
-| stxparam    | 38 | pass |
-
-Approximately 322,000 expression tests pass total; the one functional
-failure is the documented PRNG corner case above. (`param.rktl` and
+`stxparam`. All 15 suites pass at the pin `c664c55e00` (324,656 tests). (`param.rktl` and
 `port.rktl` are intentionally not in the default slice: the former has
 a cosmetic test that pattern-matches on the source-file name in an
 error trace, which fails because we drive the harness through stdin;
@@ -1740,62 +872,33 @@ the emcc link, ~30–45 min), but a build whose key inputs are unchanged is a
 *clone-free, emsdk-free* cache assemble in seconds (`ensure-base-runtime!`
 returns straight from the cache without touching the clone — see "the two build
 layers"). `actions/cache` persists `.work/{runtime,sdk,app-payload}-cache` keyed
-on the same inputs the build-key is computed from — `upstream.lock`, `patches/`,
-`overlay/`, `wasm-deps/`, the `runtime-glue/` link-JS + `serve.rkt`,
+on the same inputs the build-key is computed from: `upstream.lock`,
+`build/em-build.rkt`, `wasm-deps/`, `runtime-glue/`, `package-patches/`,
 `apps/ide/app.rkt`, and `packages/web-repl/`. Any change to those busts the
 cache → a full cold rebuild; everything else (app/page/example/test edits) hits
-it. The clone (`.work/racket`) is **not** cached — it's huge and mutated, and a
-cold build re-`sync`s it on demand.
+it. The clone and Racket build (`.work/{racket,build}`) are **not** cached.
 
 **FFI draw-stack smoke.** `test/node/run-draw-stack.sh` wraps
 `draw-stack-test.rkt` into a pass/fail gate: it asserts `ffi-lib` resolves
-`libcairo` and that a real `cairo_image_surface_create_for_data` + paint reads
-back the expected `40 80 ff ff` pixel. It runs against the clone's node
-`racket.js`, which exists **iff a cold build happened** — exactly when the
-cairo/png/freetype linkage (`wasm-deps`/delta) could have changed. On a warm
-cache-hit build the clone is absent and the runtime is byte-identical to a prior
-green run, so the wrapper skips (exit 0). It does *not* assert on the test's
-`dynamic-require racket/draw/unsafe/...` lines: the node base runtime bakes
-`PKGS=`, so the draw-lib *collection* isn't present and those requires error
-benignly (the live cairo paint is the real end-to-end proof).
+`libcairo` and that a real `cairo_image_surface_create_for_data` + paint back the expected `40 80 ff ff` pixel. It runs `.work/runtime/racket.js`, which
+exists **iff a cold build happened**, exactly when the cairo/png/freetype linkage
+could have changed. On a warm cache-hit build the wrapper skips (exit 0). It does
+*not* assert on the test's `dynamic-require racket/draw/unsafe/...` lines: the
+base runtime has no `draw-lib`, so those requires error benignly (the live cairo
+paint is the real end-to-end proof).
 
-**Host toolchain for the cold path.** A cold build needs a native *threaded*
-host Chez (`--scheme`, the cross-compiler host) and a host Racket whose *version*
-matches the pin (`--racket`, so the cross-server xpatch loads). Neither exists on
-a stock runner, and the orchestrator can't bootstrap Chez itself: `sync`'s
-`clean -ffdx` strips `boot/pb`, and the pinned upstream *vendors* `ChezScheme`
-as a tree **without** `boot/` (so `build.zuo`'s pb path is unavailable). So CI
-builds both from `racket/racket` at the pin SHA. There is **no BC fallback** in
-Chez 10.x, so `racket/src/configure` needs `ChezScheme/boot/pb` for its CS-only
-bootstrap; the workflow provisions it from `racket/pb`, picking the branch that
-matches the vendored `scheme-version` (`#x0a050001` → 10.5.0.1 →
-`v10.5.0-pre-release.1-<rev>`, which carries `petite.boot`/`scheme.boot`). The
-in-tree `racket/src` build then produces a version-matched `racket/bin/racket`
-(the `--racket`), but it only leaves the **pb** (portable-bytecode) bootstrap
-scheme — not a native threaded one — so the workflow *also* runs a standalone
-`cd racket/src/ChezScheme && ./configure --threads && make`, yielding the
-threaded host Chez at `racket/src/ChezScheme/<mach>/bin/<mach>/scheme` (the
-`--scheme`). The workflow caches that tree on the pin SHA
-(it rarely changes) and passes `--scheme/--racket` into the orchestrator. The
-host build is gated on the orchestrator cache *missing* (a warm assemble is
-toolchain-free, so it's skipped then). The **first CI run is cold**: the host
-toolchain build **plus** the orchestrator's own cross-build; both are cached
-afterward. (Locally you sidestep all this by passing a prebuilt
-`--scheme`/`--racket`, which is why the in-orchestrator Chez bootstrap was never
-exercised.) On a pin bump that changes the Chez version, the `racket/pb` branch
-is re-derived automatically from the new `scheme-version`.
+**Host toolchain for the cold path.** A cold build needs a host Racket whose
+version matches the pin and a matching host Chez Scheme (see "Host Racket and
+host Chez Scheme"). A stock runner has neither. The orchestrator can build the
+Chez Scheme but not the Racket, so CI builds both from `racket/racket` at the pin,
+starting with `make fetch-pb`, and caches the tree on the pin SHA. The host build
+is gated on the orchestrator cache *missing*. The **first CI run is cold**: the
+host toolchain build plus the orchestrator's own cross-build.
 
-**emcc link arg-length (Linux portability).** The `wasm` link force-keeps the
-dep symbols cairo/png/freetype register (`-Wl,-u,<symbol>`) — thousands of them,
-read from `wasm_deps_uflags.txt`. Inlined onto the command line they make it
-~240 KB, and `build.zuo` runs the link via `shell/wait` (→ `sh -c "<cmd>"`); a
-single argv string that large exceeds Linux's `MAX_ARG_STRLEN` (128 KB) and the
-link dies instantly with zuo's "exec failed". macOS has no per-arg cap, so it
-worked locally. Fix (in `patches/racket/src/cs/c/build.zuo.patch`): pass that
-file to emcc as a `@response-file` instead of inlining it, keeping the command
-short. This touches the **delta**, so it shifts the build-key (the committed
-cache entry changes); it was hand-edited into the patch (re-running the fork
-extractor would need the same edit on the fork side).
+**emsdk version.** CI pins the version that was verified locally, because a
+floating `latest` broke the browser surface once: between 5.0.7 and 6.0.2,
+`mainScriptUrlOrBlob` stopped being read by default, and the runtime hung at
+"Preparing (1)". The link now asks for that property explicitly.
 
 **Deploy** to Netlify (COOP/COEP headers already in
 `apps/ide/public/netlify.toml`) is intentionally left as a commented `deploy`
@@ -1807,16 +910,24 @@ suite is trusted.
 `test/node/perf-bench.rktl` is a single-threaded, CPU-bound
 microbenchmark shared by both runtimes. It is timed *internally* with
 `current-process-milliseconds` / `current-inexact-milliseconds`, so the
-WASM runtime's large startup and `.data` mount cost is excluded -- the
+WASM runtime's startup cost is excluded -- the
 numbers below are steady-state compute only. Run it by piping the script
 through either runtime's stdin REPL:
 
 ```sh
 # native host racket
 racket < test/node/perf-bench.rktl | grep BENCH
-# WASM under node (against the orchestrator's clone)
-node .work/racket/racket/src/build/cs/c/wasm/racket.js < test/node/perf-bench.rktl | grep BENCH
+# WASM under node
+node .work/runtime/racket.js < test/node/perf-bench.rktl | grep BENCH
 ```
+
+**These figures are from the patched era (v9.2) and have not been measured again.**
+Forms at the REPL still always run in the `pb` interpreter. Upstream's run-time
+translation to WebAssembly (`enable-pbwasm`) exists only in builds without
+threads: `PBWASM` in `ChezScheme/c/externs.h` requires `!defined(PTHREADS)`. This
+project configures with `--enable-pthread`, so the parameter starts as `#f`, and
+setting it doesn't cause any translation. On a 10M-iteration `for/fold`, an
+unthreaded build took 7 ms with translation, versus about 57 ms here.
 
 Measured on an Apple M3 Pro, node v22.16.0 (arm64). Native is
 `minimal-racket` v9.2.0.5 [cs], a 64-bit build; WASM is this tree's
@@ -1855,8 +966,7 @@ Takeaways:
   native -- a real characteristic of the port (bignums appear far
   sooner), but not an apples-to-apples loop comparison. Keep the 32-bit
   fixnum boundary in mind when reading any integer-heavy figure; see also
-  the `number` PRNG large-range note in the test-suite section, which has
-  the same 32-bit root cause.
+  "Traps to remember".
 
 These are interpreted-pb vs. native-compiled numbers. The realistic
 ceiling for the WASM side is whatever AOT-compiling user code (a
@@ -1865,70 +975,31 @@ would buy -- both out of scope for the current `pb`-interpreted port.
 
 ## Preloading additional Racket packages
 
-`/collects` (the core distribution) is preloaded automatically; everything
-else (anything under `racket/share/pkgs/`) has to be opted in.
+The main collections are embedded in `racket.wasm`; everything else has to be
+opted in as a package.
 
 ### The mechanism
 
-Racket finds packages through `links.rktd` files. The installation-scope
-one is discovered at `<config-dir>/../share/links.rktd`; our
-`main_em.c` sets `<config-dir>` to `/etc`, so that resolves to
-`/share/links.rktd`. Each entry of the form
-`(root (#"pkgs" #"<name>"))` says "treat everything under
-`/share/pkgs/<name>/` as if it were on the collection root path."
+Racket finds installation-wide packages through `/racket/share/links.rktd` in the
+runtime's file system. An entry of the form `(root (#"pkgs" #"<name>"))` says
+"treat everything under `/racket/share/pkgs/<name>/` as if it were on the
+collection root path."
 
-Both that links file and the package tree are **build artifacts**, not
-hand-maintained: `racket/share/links.rktd` and `racket/share/pkgs/` are
-git-ignored and populated by the in-tree package install (main.zuo
-`install-base-pkgs`, run on the wasm path before `wasm-setup`). The
-wasm link (`cs/c/build.zuo`, `share-preloads`) then preloads them
-**wholesale**:
-
-```
---preload-file racket/share/pkgs@/share/pkgs
---preload-file racket/share/links.rktd@/share/links.rktd
-```
-
-plus every in-tree package the links file points at under `/pkgs/<name>`.
-Not all links entries live under `share/pkgs`: catalog packages are
-*copied* there (a `(root (#"pkgs" #"name"))` entry, covered by the
-wholesale `share/pkgs` preload), but in-tree packages are *linked in
-place* and show up as `static-root` entries (the core
-metapackages/libraries -- `base`, `racket-lib`, `compiler-lib`, `zo-lib`,
-...) or named-collection entries (any in-tree local source package), all
-with a `(up up #"pkgs" #"name")` path that
-resolves -- relative to the links file's `/share` dir -- to
-`/pkgs/<name>`. Their source is the in-tree `<root>/pkgs/<name>`. Racket
-errors reading `links.rktd` if any referenced dir is absent, so
-`share-preloads` **parses `links.rktd`** and preloads each `/pkgs/<name>`
-it finds (`links-pkgs-roots` in `cs/c/build.zuo`) rather than hardcoding a
-list -- adding a package whose deps drag in new in-tree libraries needs no
-edit to the link step. So there are no per-package emcc flags: anything
-the install dropped under `racket/share/pkgs` or linked into `/pkgs` with a
-links entry ships automatically. (The old `share-links.rktd` +
-per-package `--preload-file` scheme is gone.)
+Neither the links file nor the package tree is embedded in `racket.wasm`. Both
+come from the **package payload**, `share.data`, which is loaded before Racket
+starts; see "Packages as a separate data file". Upstream's build
+also embeds packages installed in its own `em/share` directory; nothing is
+installed there, because an embedded `links.rktd` would conflict with the
+payload's.
 
 ### Adding a new package
 
-The selector is the build's **`PKGS`** variable (see `buildit.sh`:
-`PKGS="draw-lib web-repl"`). `install-base-pkgs` catalogs `./pkgs`
-(every directory there is a source package, via `pkg/dirs-catalog`),
-then runs `raco pkg install <REQUIRED_PKGS> <PKGS>` with
-`--deps search-auto`, so transitive deps come along.
-
-1. **Local package?** The orchestrator route is **`#:local-pkgs`** (a path
-   anywhere on disk), `--copy`-installed into `share/pkgs` -- the clone stays
-   pure upstream-delta. See "Local app packages" above; this is how `web-repl`
-   (now at `packages/web-repl`) ships. (The older in-tree route -- drop the
-   source under the clone's `pkgs/<name>/` so `pkg/dirs-catalog` catalogs it and
-   add `<name>` to `PKGS` -- still works for packages that genuinely live in the
-   tree.) **Catalog package** (like `draw-lib`)? Skip this -- it resolves from
-   the configured catalog. Either way, check `info.rkt`'s `deps` for
-   native-library needs (see "FFI dependencies" below).
-2. Add `<name>` to `PKGS` in the build invocation.
-3. Rebuild (`make wasm` / `buildit.sh`). The install writes
-   `racket/share/pkgs/<name>` + its links entry; the link preloads the
-   tree. `(require <name>)` now works in the image.
+1. **Catalog package** (like `draw-lib`)? Add its name to `'pkgs` in the app's
+   `app.rkt`, or use `--pkgs`. Transitive deps come along. **Local package?** Add
+   its directory to `'local-pkgs`; see "Local app packages" above.
+2. Check whether it needs native libraries (see "FFI dependencies" below), and add
+   them to `'wasm-libs`.
+3. Rebuild with `racket build/main.rkt app <dir>`.
 
 ### Trimming doc-only build-deps
 
@@ -1960,8 +1031,7 @@ package. Don't reintroduce per-package vendoring for build-dep trimming.
 
 Shrinking the payload below the ~70 MB source ship means **binary-only**
 packages: `.zo`-only, source + docs stripped, `build-deps` pruned. This now
-lives in the **clone-free consume** (`build/consume.rkt`), not the old
-clone-bound `make wasm-binary-pkgs` path (superseded; see below). The consume's
+lives in the **clone-free consume** (`build/consume.rkt`). The consume's
 first pass (`refresh-pkg-catalog!`) re-emits each staged, in-place
 tpb32l-compiled package through `pkg/strip`'s `generate-stripped-directory` into
 an SDK-keyed **dirs-catalog** of stripped package *directories*
@@ -1988,8 +1058,7 @@ have very different host-safety profiles:
   (`fasl-read: incompatible ... machine-type 'tpb32l`). That is why the strip runs
   as a **subprocess** (`build/strip-catalog.rkt`) of the host racket with the same
   cross flags as the install (`-G <etc> -MCR <hostzo>:<xtgt> --cross-compiler
-  tpb32l <cc>`): under it, `read` decodes the target `.zo` exactly as the old
-  `make wasm-binary-pkgs` path did. `(strip-binary-compile-info #f)` keeps the
+  tpb32l <cc>`): under it, `read` decodes the target `.zo`. `(strip-binary-compile-info #f)` keeps the
   strip from `managed-compile-zo`-ing the rewritten `info.rkt` on the host (which
   would inject host bytecode); the final cross `raco setup` compiles it for tpb32l.
   On the IDE closure this took the payload 67 MB -> ~45 MB and the install set
@@ -2006,7 +1075,7 @@ its `.zo` (the final cross `raco setup` regenerates it for tpb32l if wanted). Th
 is the in-process equivalent of the old path's `build/zo` machine-independent
 mirror.
 
-The catalog is **keyed by the SDK** (delta + `wasm-deps`) because its tpb32l `.zo`
+The catalog is **keyed by the SDK** (build inputs + `wasm-deps`) because its tpb32l `.zo`
 depend on them, and it **accumulates**: each app's packages are staged + stripped
 once (`--skip-installed` keeps re-runs incremental) and the final consume selects
 just that app's closure out of it. A `STRIP-MODE` change is detected via a
@@ -2015,21 +1084,6 @@ automatic in `'binary-lib`: with the local binary catalog as the install source,
 `--deps search-auto` walks only runtime `deps`, so build-only packages
 (`racket-doc`, `scribble-lib`, `rackunit-lib`, …) are never fetched -- the general
 replacement for per-package vendoring (the old `datalog` hand-trim, long removed).
-
-**Removed clone-bound path.** An earlier mechanism did the same strip *inside*
-the clone -- `make wasm-binary-pkgs` (`racket/src/build-wasm-binary-pkgs.rkt`)
-produced a `.wasm-pkgs-cache/catalog` that `main.zuo`'s `install-base-pkgs`
-consumed, driven by `build/pkgs.rkt`'s `rebuild-binary-catalog`. The SDK-keyed
-catalog made it redundant, so it has been **removed** (the make target, the
-overlay strip script, the `install-base-pkgs` binary branch, and the orchestrator
-command + module). Its `build/zo`-root trick (a machine-independent host-loadable
-mirror so `get-info/full` could run each `info.rkt` while the in-place `compiled/`
-was tpb32l) addressed the same host-trap as this section's
-`strip-binary-compile-info #f` + the `harvest!` `info_rkt.zo` skip. NOTE: the
-removal hand-edits `patches/main.zuo.patch` + `patches/Makefile.patch`, so a
-re-run of `build/extract-from-fork.rkt` against an *unmodified* fork would
-reintroduce the make target (the overlay script is guarded by the extractor's
-skip list); reconcile by cleaning the fork if you ever re-extract.
 
 **Notes / traps (catalog path):**
 
@@ -2055,24 +1109,16 @@ surfaces ship the package payload as a **separate Emscripten data file** —
 link. Changing packages then means: re-install + repack (`pack-pkgs`),
 **no relink** (and, since the packer is pure Racket, **no emsdk** either).
 
-The split (in `cs/c/build.zuo`, the `wasm` target): the link preloads only
-`core-preloads` (boot images + `/collects` + `/etc`, which change only on a
-Racket-version rebuild) into the MEMFS, for both the node (`racket.*`) and
-browser (`racket-web.*`) surfaces. The package tree is no longer referenced in
-the link at all.
+`racket.wasm` embeds only the boot files, main collections, and `/racket/etc`,
+which change only with the pin. The package tree isn't part of the link.
 
-The orchestrator's `pack-share-data` (`build/pack.rkt`) is a **pure-Racket
-equivalent of `file_packager.py`** — it needs no emsdk, just racket. It emits
-`share.data`/`share.data.js` into the wasm out dir from the installed tree: the
-wholesale `/share/pkgs`, `/share/links.rktd`, and every in-tree `/pkgs/<name>`
-the links file points at (the `links-pkgs-roots` parse of `links.rktd` for
-`(up up #"pkgs" #"name")` entries — formerly in `build.zuo`, now living **only**
-here). The artifact is dead simple: `share.data` is the package files
-concatenated, and `share.data.js` carries each file's `[start,end)` + the
-directory tree and replays them into MEMFS via the documented preload ABI below.
-It is wired into `build` (the base-runtime pack, before `collect-outputs`) and
-exposed standalone as `racket build/main.rkt pack-pkgs` for the
-repack-without-relink path.
+The packer (`build/pack.rkt`) is a **pure-Racket equivalent of
+`file_packager.py`**, so it needs no `emcc`. The artifact is dead simple:
+`share.data` is the package files concatenated, and `share.data.js` carries each
+file's `[start,end)` + the directory tree and replays them into the file system via
+the preload ABI below. Files go under `/racket/share/pkgs`, plus
+`/racket/share/links.rktd`. A build packs automatically, and
+`racket build/main.rkt pack-pkgs` repacks the base payload alone.
 
 > The pure packer was verified equivalent to `file_packager.py` three ways: the
 > two `share.data`s are byte-size-identical (same file set/bytes; only the
@@ -2113,7 +1159,7 @@ packer uses sha1, prefixed `sha1-` to keep the scheme explicit.)
 
 Runtime wiring loads `share.data.js` so its loader pushes onto `Module.preRun`
 and gates `run()` via `addRunDependency` until `share.data` is in MEMFS — so
-`/share/pkgs` is present before `main()`, exactly as when it was in-link:
+`/racket/share/pkgs` is present before `main()`:
 
 - **Browser:** `shell-worker.js` does `importScripts("./share.data.js")`
   **before** `importScripts("./racket-web.js")`. The loader runs in the worker's
@@ -2131,21 +1177,16 @@ Two runtime methods the externally-loaded loader reaches by name —
 `FS_createPath` and `FS_createDataFile` — plus `addRunDependency` /
 `removeRunDependency` are added to each link's `-sEXPORTED_RUNTIME_METHODS` (the
 two `RunDependency` helpers are also used by the share.data loader itself; the
-in-link core loader uses minified locals and needs none exported). If the loader references a method not
+embedded core files need none exported). If the loader references a method not
 yet exported, boot aborts with an "X is not exported" error — add it to that list
 and rebuild. (The pure packer deliberately uses only these four, the same set
 `file_packager` reached for, so the export list is unchanged.)
 
 ### A `web-repl` helper collection
 
-`racket/collects/web-repl/` is the home for the WASM browser-surface
-helpers, so IDE users `(require ...)` instead of pasting
-`vm-eval` blobs. It is a plain **collection**, not a package: dropping
-it under `racket/collects` puts it on the default collection path and
-the wasm link preloads `/collects` wholesale, so it ships with **no
-`PKGS` / links / catalog machinery at all** (deliberately the simple
-route for now -- revisit if these helpers ever need their own
-versioned package). Modules:
+`packages/web-repl` is the home for the WASM browser-surface helpers, so IDE users
+`(require ...)` them instead of pasting `vm-eval` blobs. It's a local package that
+the IDE lists in its `'local-pkgs`. Modules:
 
 - `web-repl/display-bm` -- `(display-bm bm)` blits a racket/draw
   `bitmap%` to the page (one inline `<canvas>` per call).
@@ -2212,34 +1253,28 @@ code is what requires `racket/draw`).
 ### FFI dependencies
 
 Most non-trivial packages bind to native libraries via `ffi-lib` +
-`get-ffi-obj`. With the Phase C shim (rktio dll hooks + Chez's
-`Sforeign_lookup`, see boot.c) any `(ffi-lib "<name>")` succeeds with
-a sentinel handle; the actual gate is whether each `get-ffi-obj`
-name was registered with `Sforeign_symbol`.
+`get-ffi-obj`. There is no dynamic linking, so everything is linked statically,
+and both steps consult tables:
 
-For libraries we *do* link (Cairo, libpng, FreeType), the
-`DEP_SYMBOLS_MODE=scrape` line in the recipe pulls every public
-symbol out of the static archive via `llvm-nm`; the recipe pattern
-in §2 has examples.
+- `(ffi-lib "<name>")` succeeds only if the library was declared with
+  `racket_em_builtin_library`. A recipe's `DEP_FFI_LIBS` does that. Otherwise,
+  the failure is the same as for a missing library on any platform.
+- `(get-ffi-obj "<symbol>" lib)` succeeds only if the function was registered with
+  `Sforeign_symbol`. The `DEP_SYMBOLS_MODE=scrape` line in a recipe registers every
+  public symbol of the static archive, as found by `llvm-nm`. Otherwise, the
+  failure is `could not find export from foreign library`, which names the missing
+  entry point.
 
-For libraries we *don't* link yet (libjpeg, expat, fontconfig,
-pango, glib, harfbuzz at the time of writing), `(require <pkg>)`
-fails at module load with `ffi-obj: could not find export from
-foreign library, name: <C-symbol>`. That error names exactly the
-missing entry point; the fix is to add a recipe for the underlying
-library and relink. `wasm-deps/deps/cairo.sh` is the template for
-a meson recipe with symbol scraping.
+The fix for either is a recipe for the library; `wasm-deps/deps/cairo.sh` is the
+template for a meson recipe with symbol scraping.
 
-A stub mechanism exists for the few cases where binding to a no-op
-unblocks load (`racket/src/cs/c/wasm_stubs.c` provides
-`wasm_unimplemented_stub` and `wasm_passthrough_stub`; the
-commented-out block in `wasm_extras.inc` shows the pattern). It is
-not a substitute for actually linking the library: WASM
-`call_indirect` is signature-typed, so a stub only works for
-callers whose FFI signature matches the stub's C signature -- which
-is rarely true for non-trivial APIs.
+`runtime-glue/c/wasm_stubs.c` has stubs for the few cases where binding to a no-op
+unblocks load (`wasm_unimplemented_stub` and `wasm_passthrough_stub`, registered
+in `em-foreign.c`). That's not a substitute for linking the library: WASM
+`call_indirect` is signature-typed, so a stub works only for callers whose
+signature matches the stub's.
 
-### Status
+### `racket/draw`
 
 **`(require racket/draw)` works.** Tier 2's full native dep tree is
 linked (Cairo + libpng + FreeType + libjpeg-turbo + pcre2 + expat +
@@ -2247,15 +1282,13 @@ GLib + FontConfig + HarfBuzz + Pango, ~12 archives totalling several
 megabytes of static code). `make-bitmap` returns a real `bitmap%`,
 `make-dc` returns a working `bitmap-dc%`, and `(send dc draw-ellipse
 ...)` / `(send dc draw-rectangle ...)` execute through Cairo's
-software backend without error. The wasm grew from ~26 MB to ~32 MB
-and the .data from ~87 MB to ~95 MB.
+software backend without error.
 
 > **Text rendering -- works on node AND the browser.** Drawing (geometry)
 > works as above. *Text* (`get-text-extent`, `draw-text`, `pict`'s `text`)
 > required three function-pointer/signature fixes plus fontconfig
 > provisioning (node), and then `-sPROXY_TO_PTHREAD` + two glue/runtime
-> tweaks (browser). All are **merged into this repo's delta** (re-homed from
-> the old fork branch `wasm-text-fonts-wip`). See the "Text / Pango" section
+> tweaks (browser). See the "Text / Pango" section
 > just below for the node fixes and "Browser text" for the PROXY fix and where
 > each change lives. The browser IDE now renders Pango text inline (verified in
 > headless Chromium); `web-repl/text`'s Canvas-2D path remains available as a
@@ -2263,7 +1296,7 @@ and the .data from ~87 MB to ~95 MB.
 
 A handful of libm / libc essentials (fmod, pow, sqrt, sin/cos/tan,
 atan2, exp/log, floor/ceil/round/trunc, fabs) are registered in
-`wasm_extras.inc` because draw-lib's color math reaches them via
+`runtime-glue/c/em-foreign.c` because draw-lib's color math reaches them via
 `(ffi-lib #f)` (look in any opened library). The Emscripten sysroot
 links the math library statically; the Sforeign_symbol entries
 just expose the addresses to `Sforeign_lookup`.
@@ -2323,7 +1356,7 @@ single `raco setup --pkgs <whole staged closure>` (`setup-pkgs!`, same host-safe
 `-MCR`/`-G` cross discipline), so the built catalog archives **patched**
 `tpb32l` `.zo` and every dependent compiles against the patched source
 (`discover-pkg-patches` scans `package-patches/<pkg>/*.patch`). The patch dir is
-folded into the **delta-hash** (`build/cache.rkt` / `config.rkt`
+folded into the **build key** (`build/cache.rkt` / `config.rkt`
 `package-patches-dir`), so editing it yields a fresh SDK/catalog/payload. (The
 real fix is upstream in `racket/draw`, worth a PR.)
 
@@ -2407,11 +1440,11 @@ require rewriting the sort infrastructure; defer until actually triggered.
 fixed, text *executes*, but was flaky without a config + a font
 (`FcInitLoadConfigAndFonts` returns NULL; Pango then sometimes returns
 degenerate metrics and `pict->bitmap` fails). Fixed by shipping
-`overlay/racket/src/cs/c/wasm-fonts/` (DejaVuSans.ttf + a minimal `fonts.conf`):
-`build.zuo`'s `core-preloads` drops them at `/share/fonts/DejaVuSans.ttf` and
-`/etc/fonts/fonts.conf` on both surfaces, and `main_em.c` exports
-`FONTCONFIG_FILE`/`FONTCONFIG_PATH`/`HOME`/`XDG_CACHE_HOME` and `mkdir`s a
-writable cache before boot. **Under node, text now renders reliably.**
+`runtime-glue/fonts/` (DejaVuSans.ttf + a minimal `fonts.conf`): the link embeds
+them at `/share/fonts/DejaVuSans.ttf` and `/etc/fonts/fonts.conf` on both surfaces,
+and `em-foreign.c` sets `FONTCONFIG_FILE`/`FONTCONFIG_PATH`/`HOME`/`XDG_CACHE_HOME`
+and makes a writable cache directory before boot. **Under node, text now renders
+reliably.**
 
 **Why not `-sEMULATE_FUNCTION_POINTER_CASTS=1`.** It would fix the C-side casts
 at once, but (a) it doesn't link -- `wasm-opt --fpcast-emu` aborts with
@@ -2438,15 +1471,15 @@ stdin/DOM rings). When Racket runs **on** that worker, the worker is the
 module's "main thread", so it can never spawn/handshake the GLib helper thread
 the cond waits on (node spawns it fine, hence node always worked).
 
-**Fixed by running Racket on a proxied pthread (`-sPROXY_TO_PTHREAD`).** Two
-small changes, no source patches to GLib/Pango, no shell-IO rewrite:
+**Fixed by running Racket on a proxied pthread (`-sPROXY_TO_PTHREAD`).** The
+pieces are:
 
-1. **`build.zuo.patch`** adds `-sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=4` to the
-   **browser** emcc link. `main()`/Racket now runs on a child pthread (a nested
-   worker); the shell worker becomes the proxy-pump/main thread and stays free
-   to service `pthread_create` + proxied main-thread ops, so the GLib helper
-   thread spawns and `g_cond_wait` completes. The SAB stdin/stdout/DOM rings are
-   shared memory, so they keep working across the thread boundary unchanged.
+1. **The link** uses `-sPROXY_TO_PTHREAD` (from upstream, on both surfaces) and
+   `-sPTHREAD_POOL_SIZE=4` (ours, browser only). `main()`/Racket runs on a child
+   pthread (a nested worker); the shell worker becomes the proxy-pump/main thread
+   and stays free to service `pthread_create` + proxied main-thread ops, so the
+   GLib helper thread spawns and `g_cond_wait` completes. The rings are shared
+   memory, so they keep working across the thread boundary.
 2. **`runtime-glue/shell-worker.js`** sets `Module.mainScriptUrlOrBlob =
    "./racket-web.js"`. Without it, Emscripten spawns its pthread pool by
    `new Worker(_scriptName)` where `_scriptName` is the *current* worker's URL
@@ -2473,9 +1506,6 @@ pane. `-sPTHREAD_POOL_SIZE` alone (no PROXY) was the earlier dead end -- it hung
 at startup because the pool handshake also needs the worker to pump messages,
 which it can't once it boots Racket synchronously; PROXY is what frees it.
 
-Cost: an always-on proxy worker + a small pthread pool, and a modestly larger
-browser link. The node surface is unaffected (its link has no PROXY flag).
-
 **Page-side follow-up: PROXY reorders `ready` ahead of the loader-status drain.**
 With PROXY the worker posts `ready` (from `onRuntimeInitialized`) *before* the
 final Emscripten `setStatus("")` that fires as the file-packager drains its
@@ -2492,14 +1522,11 @@ picked up by the post-build example-merge with no relink.)
 
 ## Calling WASM-specific primitives from Racket
 
-WASM-specific C functions (sync-XHR HTTP, pixel-buffer-to-canvas blit,
-future WebSocket TCP, etc.) live in `racket/src/cs/c/wasm_*.c` and are
-registered into Chez's foreign-symbol table via
-`racket/src/cs/c/wasm_extras.inc` -- the same mechanism rktio uses.
-The build wires this in by compiling `boot.c` with
-`-DRACKET_EXTRA_FOREIGN_INC='"wasm_extras.inc"'`; `boot.c`'s
-`init_foreign` then `#include`s the file after `rktio.inc` and runs
-its `Sforeign_symbol(...)` calls during heap build.
+WASM-specific C functions (sync-XHR HTTP, pixel-buffer-to-canvas blit, etc.) live
+in `runtime-glue/c/wasm_*.c`. `runtime-glue/c/em-foreign.c` registers them with
+`Sforeign_symbol` in `racket_em_init_foreign`, which upstream's
+`--enable-emforeign` arranges to call during boot. A new file also needs to be
+listed in `common-glue` or `browser-glue` in `build/em-build.rkt`.
 
 Available primitives today (both reachable from Racket via the
 `vm-eval` + `foreign-procedure` pattern shown below):
@@ -2564,7 +1591,7 @@ page   -> worker  [reply_seq, reply_len, reply_buf[]]
 ```
 
 Worker side (the `wasm_dom_eval` EM_JS body in
-`racket/src/cs/c/wasm_dom.c`):
+`runtime-glue/c/wasm_dom.c`):
 
 1. Copy the JS source string into `cmd_buf`, set `cmd_len`.
 2. Atomically increment `cmd_seq` (release-publishes the data).
@@ -2625,16 +1652,11 @@ A Racket-side wrapper (the `web-repl/dom` collection packages this):
 (define ua (dom-eval "navigator.userAgent"))
 ```
 
-**The FFI access path is not `get-ffi-obj`.** Under WASM there is no
-dynamic linker -- `dlopen` doesn't exist, all symbols are statically
-linked into the one wasm module, and Chez's `(cs)load_shared_object`
-foreign-entry is not built. `(get-ffi-obj 'name #f ...)` therefore
-fails with `ffi-lib: could not load foreign library / path: [all
-opened] / system error: dynamic linking not enabled` because
-`ffi-lib` routes through rktio's `rktio_dll_open`, which is a stub on
-Emscripten.
+**`get-ffi-obj` on `#f` is not the usual access path.** These functions aren't in
+any library, so the `web-repl` modules and the GUI backend use Chez's
+`foreign-procedure`, which also avoids libffi overhead.
 
-Reach Sforeign_symbol-registered names directly via Chez's
+Reach `Sforeign_symbol`-registered names directly via Chez's
 `foreign-procedure`, available from Racket through the
 `ffi/unsafe/vm` shim that Racket itself uses for the rktio surface.
 The pattern:
@@ -2677,18 +1699,18 @@ own addressable canvas, created on first blit and removed via
 `wasm_canvas_destroy` when the frame hides. The page owns window placement
 (page-managed stacking); `wx/wasm/queue.rkt` keeps a z-order only to decide
 modal **input** grab, not which canvas paints. The runtime-level foundation
-is wired into the delta; the mred backend itself + page event wiring are WIP.
+is in place; the mred backend itself + page event wiring are WIP.
 See `gui-backend/README.md`.
 
 Page->worker GUI input rides a third SAB ring, the mirror of the stdin
-ring: **`racket/src/cs/c/wasm_gui_events.c`** holds a fixed-width record
+ring: **`runtime-glue/c/wasm_gui_events.c`** holds a fixed-width record
 ring (6 int32 per record: type, frame-id, x, y, k, mods) and exposes
-`wasm_gui_events_poll(out, max)` (registered in `wasm_extras.inc`,
+`wasm_gui_events_poll(out, max)` (registered in `em-foreign.c`,
 reachable via `vm-eval`/`foreign-procedure`; node stub returns 0). The
 ring accessors `_gui_events_addr/_cap/_fields` are added to the browser
-link `EXPORTED_FUNCTIONS`, and `shell-worker.js` posts their offsets to
+link's `EXPORTED_FUNCTIONS`, and `shell-worker.js` posts their offsets to
 the page in the `ready` message (`guiEvents`). `wasm_gui_events` is a
-common prim (`wasm-prim-names`), linked into both surfaces.
+common prim (`common-glue`), linked into both surfaces.
 
 The event-pump idle-wake is deliberately deferred: Cocoa's
 `unsafe-set-sleep-in-thread!` needs OS threads this build disables, and
@@ -2700,66 +1722,9 @@ refinement once measured against a real build.
 
 ## What still has to be written
 
-The boot harness (`racket/src/cs/c/main_em.c`) is in place, pbchunk is
-wired into the link, and node boot is down to ~2 s with correct
-evaluation verified. The browser shell hosts the runtime in a
-dedicated Web Worker with `Atomics.wait`-blocked stdin, swapped from
-an xterm to a plain textarea + scrolling output pane so the browser
-handles all editing. ~319,500 Racket core-test assertions pass under
-`node racket.js` (one known PRNG corner-case failure, documented
-below).
-
 ### Capability gaps (concrete TODOs)
 
-1. **PRNG large-range corner case.** `(random N)` for some `N > 2^31`
-   disagrees with a native CS build. Ordinary `random` and the other
-   ~76,000 number tests pass; this is a narrow wide-range corner.
-
-   Minimal reproducer (native CS `v9.2.0.5 [cs]` is the reference):
-
-   ```
-   (random-seed 7) (random 2147483649)
-   ;; native => 845508111   wasm => 330626979
-   ```
-
-   Note it is *not* a uniform "off by exactly `2^31`" as originally
-   filed -- that holds for some inputs (a fresh
-   `make-pseudo-random-generator` + `(random 3000000000)` is off by
-   `2^31`) but not this one, and many wide-range inputs match exactly
-   (e.g. with the *default* generator `(random-seed 42)` +
-   `(random 3000000000)` agrees: both `315132820`). The set of
-   diverging inputs has not been fully mapped.
-
-   **Diagnosis (revised -- the earlier "32-bit signed/unsigned in the
-   wide path" guess was wrong).** The Chez kernel wide-range routine
-   is `pseudo-random-generator-next!` in
-   `racket/src/ChezScheme/s/5_3.ss` (~line 3237), whose `random-integer`
-   builds an `N`-wide result from 31-bit `random-int(s, ...)` foreign
-   calls plus a rejection step. Reimplementing that exact algorithm in
-   plain Racket (using `(random k)` as the `random-int` primitive) and
-   tracing it produces a *byte-identical* draw/reject sequence on
-   native and wasm, and on both it yields the **wasm** answer
-   (`330626979`), via: first attempt `low=845508111 hi=1 =>
-   maybe=2992991759 >= x => reject`, second attempt `=> 330626979`.
-
-   So wasm is faithfully executing the `5_3.ss` wide-range wrapper; it
-   is the *native* builtin that does **not** match that algorithm (it
-   returns the un-rejected first low draw, `845508111`). The real
-   divergence is therefore *which* implementation of `(random bignum)`
-   each build dispatches to -- native reaches a different path (a
-   Racket-level `random` in `racket/src/cs/rumble/random.ss`, or a
-   direct primitive, that pre-empts the Chez `5_3.ss` wrapper) while
-   wasm falls through to the Chez wrapper. The mrg32k3a stream itself
-   and the single-digit path (`(random 2^31)`) are bit-identical
-   across the two builds, so the generator core is fine.
-
-   Next step when this is picked up: trace what `(random bignum)`
-   actually binds to on native CS and why the wasm build resolves a
-   different one, rather than hunting for an arithmetic bug in the
-   `5_3.ss` path (there isn't one). Left as a known, low-impact
-   divergence for now.
-
-2. **`#:pool 'own` thread pool slowdown surfaced by `port.rktl`.**
+1. **`#:pool 'own` thread pool slowdown surfaced by `port.rktl`.**
    The hypothesis that `port.rktl` was tripping an unimplemented
    rktio call turned out to be wrong on bisection. Output is
    *heavily* buffered in the WASM/node pipeline (no flush until a
@@ -2797,7 +1762,7 @@ below).
    exception-field tests pass. The same suite on a native build
    takes a few seconds.
 
-3. **Persistent home via WASMFS + OPFS (shipped 2026-06).**
+2. **Persistent home via WASMFS + OPFS (shipped 2026-06).**
    The browser surface runs on **WASMFS** (`-sWASMFS=1`, replacing the
    old `-sFORCE_FILESYSTEM=1 -lidbfs.js`), with `/home/web_user`
    mounted on an **OPFS** backend. OPFS gives synchronous
@@ -2809,39 +1774,14 @@ below).
    Run/Stop) therefore persists user files across runs for free; only
    files left *open* at terminate are lost (as with any process kill).
 
-   **As-built wiring** (all browser-only; the node surface stays on
-   legacy FS):
-     - **Mount + redirect**, in C: `racket_wasm_browser_fs_init`
-       (`overlay/.../wasm_shell_io.c`, called from `main_em.c` before
-       `racket_boot`) does `wasmfs_create_opfs_backend()` +
-       `wasmfs_create_directory("/home/web_user", ...)`, **fail-soft**
-       to an in-memory dir if OPFS is unavailable or single-tab-locked
-       (emscripten #24648). `wasm_shell_io.o` is linked into
-       `racket-web.*` only, so `main_em.c` declares the symbol
-       `__attribute__((weak))` with a no-op default for the node link.
-     - **stdin (fd 0)**: `runtime-glue/wasmfs-stdin.js` (`--js-library`)
-       overrides `_wasmfs_stdin_get_char` (which WASMFS's
-       `StdinFile::read` loops over -- `special_files.cpp`), backed by
-       the existing SAB input ring, with the *block-on-first-empty /
-       `-1`-once-the-line-drains* discipline that dodges the per-char
-       loop trap. It also flips the io-state flag (the old
-       `shell-tty.js` job).
-     - **stdout/stderr (fds 1/2)**: WASMFS's `WritingStdFile::writeToJS`
-       (`special_files.cpp`) **line-buffers until `\n`/`\0`** before
-       calling `emscripten_out`, which would swallow the bare REPL
-       prompt and unterminated `(display ...)`. So we bypass it:
-       `runtime-glue/wasmfs-console.js` (`--js-library`) exposes a
-       C-callable `rkt_console_setup` that registers a write-only char
-       device at `/dev/console` whose `write` pushes each byte straight
-       to the SAB output ring (no newline buffering);
-       `racket_wasm_browser_fs_init` calls it and `dup2`s fds 1/2 onto
-       it. Two subtleties forced this shape: a JS-only `emscripten_out`
-       override could *not* fix the buffering (it is upstream of that
-       hook, in C); and the device must be created **on the proxied main
-       pthread** (from C in `main()`), not in `preRun`, because WASMFS
-       jsimpl device ops are dispatched on the calling thread against
-       per-thread JS state with no proxying (`js_impl_backend.h`) -- and
-       every Racket write() runs on that pthread.
+   **As-built wiring** (browser only; the node surface uses Emscripten's default
+   file system): `racket_wasm_browser_fs_init` (`runtime-glue/c/wasm_shell_io.c`,
+   called from `racket_em_init_foreign`) does `wasmfs_create_opfs_backend()` +
+   `wasmfs_create_directory("/home/web_user", ...)`, **fail-soft** to an
+   in-memory directory if OPFS is unavailable or single-tab-locked (emscripten
+   #24648). `wasm_shell_io.o` is linked into the browser surface only, so
+   `em-foreign.c` declares the function weak. The console doesn't involve WASMFS;
+   see "Threads and console I/O".
 
    **Why not the cheaper routes** (investigated 2026-06; answers the
    old "maybe proxy-to-pthread fixed mid-run flush?" TODO -- it did
@@ -2866,33 +1806,16 @@ below).
    + delivery guarantees). OPFS sidesteps both: durability is on the
    pthread itself, no parked thread in the path.
 
-   The migration was de-risked by three standalone `emcc` spikes
-   (emsdk 5.0.7, `-sWASMFS -pthread -sPROXY_TO_PTHREAD`, headless
-   Chromium), all passing: (1) OPFS from the proxied pthread persists
-   across loads (off the page main thread, so the main-thread OPFS
-   deadlock emscripten #20650 doesn't apply); (2) the
-   `_wasmfs_stdin_get_char` override works JS-only; (3) both packaging
-   paths -- `--preload-file` (boot/collects) and the separate
-   `share.data`/`share.data.js` `file_packager` artifact (via
-   `FS_createDataFile`/`FS_createPath`/`addRunDependency`, all present
-   in WASMFS) -- still deliver files to `main()`.
-
-   **Verify on the next real build** (not yet exercised end-to-end):
-   the prompt/`display`-without-newline now reaching the page through
-   the ring device; `--use-preload-cache` still functioning under
-   WASMFS (kept in the browser link); a write-then-reload persistence
-   round-trip; and that `racket/draw` text still renders (the GLib
-   font-helper thread -- the reason `PROXY_TO_PTHREAD` exists -- under
-   WASMFS). A lower-blast-radius alternative that was **not** taken
+   A lower-blast-radius alternative that was **not** taken
    ("Route B"): keep legacy FS + console and write a *custom legacy-FS
    OPFS backend* mounted only at the persistent path -- rejected
    because it reimplements the async-acquire-then-sync-I/O proxy that
    WASMFS provides for free.
 
-4. **Networking, real TCP via a WebSocket-bridged `rktio_network`.**
+3. **Networking, real TCP via a WebSocket-bridged `rktio_network`.**
    *Partially shipped*: the browser build has a `wasm_http_get` C
    primitive (sync XHR from the runtime worker, see
-   `racket/src/cs/c/wasm_http.c`), reachable from the REPL via the
+   `runtime-glue/c/wasm_http.c`), reachable from the REPL via the
    `ffi/unsafe/vm` pattern above. Covers the HTTP / CORS-allowed
    case end-to-end.
 
@@ -2913,7 +1836,7 @@ below).
    server must speak WebSocket). Half-day; orthogonal to the bridge
    work.
 
-5. **Native-feel line editing (libedit on WASM).** macOS / Linux
+4. **Native-feel line editing (libedit on WASM).** macOS / Linux
    Racket gets readline-style line editing because `readline-lib`
    FFIs against libedit/libreadline. We don't have either in the
    WASM build. Two paths: (a) port libedit (~10k LOC of BSD-licensed
@@ -2926,96 +1849,17 @@ below).
    browser shell sidesteps both by using a `<textarea>`; a node
    REPL still wants this.
 
-6. **Pre-generate `compiled/tpb32l`.** See the WIP section above
-   (`precompile-target-compiled.rkt`). Once the helper handles a
-   broader set of collections, the runtime can load `.zo` directly
-   instead of re-expanding `.rkt` source per session, which would
-   meaningfully cut warm-load time.
-
-7. **Upstream the patches against Chez/rktio/cs.** Several files
-   modified in master, all clean conditional additions that are
-   behavior-preserving on every other platform:
-     - `ChezScheme/c/ffi.c`, `ChezScheme/s/prims.ss`: libffi
-       function-table-index boxing in the `pb` foreign-callable
-       path (only fires under `__EMSCRIPTEN__`).
-     - `rktio/rktio_platform.h`, `rktio/rktio_poll_set.c`,
-       `rktio/rktio_process.c`: `__EMSCRIPTEN__` feature defines
-       and the `RKTIO_USE_SYSCONF_FOR_FD_LIMIT` fallback branches.
-     - `cs/c/boot.c`: a 4-line `#ifdef RACKET_EXTRA_FOREIGN_INC` /
-       `#include` block inside `init_foreign` that lets a build
-       inject extra `Sforeign_symbol` registrations alongside
-       rktio's. No behavior change unless the macro is defined.
-     - `cs/c/configure`: honor an explicit pb `--enable-target`
-       (e.g. `--enable-target=tpb32l`) instead of overwriting
-       `TARGET_MACH` with the host-derived `pb_machine_name`. Only
-       changes behavior when `--enable-target` names a `pb`/`tpb`
-       machine; lets the WASM build drop `--enable-mach=tpb32l` and
-       the `sed 's/^MACH = tpb32l/.../' Makefile` workaround.
-     - `ChezScheme/configure`: the `em)` `mdlinkflags` case now emits
-       the `addFunction`/`removeFunction` exports and
-       `-sALLOW_TABLE_GROWTH=1` that libffi's wasm closures need, so
-       the WASM kernel build no longer has to awk-patch `mdlinkflags`
-       in `Mf-config` after configure. Only affects emscripten builds.
-     - `cs/c/configure[.ac]`: emit
-       `PLT_CS_MACHINE_TYPE=${KERNEL_TARGET_MACH}` for *any* pb/tpb
-       target (a `case "${KERNEL_TARGET_MACH}" in *pb*)` block) rather
-       than only inside the `enable_pb` block. A pb target compiles
-       `(machine-type)` to a constant read from `PLT_CS_MACHINE_TYPE`
-       (see `rumble/system.ss`), and that is needed whether the pb
-       target was reached via `--enable-pb` or via `--enable-mach=<tpb>`
-       with a cross `--host`. Behavior-preserving for non-pb targets.
-     - `cs/c/configure[.ac]` + `cs/c/Makefile.in`: a new `EMSCRIPTEN`
-       substitution var, set `t` by an `*emscripten*` `host_os` case.
-       Lets `cs/c/build.zuo` recognize a WASM target and skip the native
-       `racketcs`/`gracketcs`/`embed-boot` steps, stopping at the boot
-       images. The same case presets `ac_cv_sizeof_void_p=4` (wasm32 /
-       tpb32l are 32-bit), since the cross sizeof bisection can't run a
-       wasm test binary and otherwise computes 0 ("Something has gone
-       wrong getting the pointer size"). No effect off emscripten.
-     - `ac/libffi.m4` (and the generated `cs/c/configure`): skip the
-       libffi `AC_TRY_LINK` when `EMSCRIPTEN=t` and treat libffi as
-       present. The link test can't run in a wasm cross environment, and
-       libffi is provided out-of-band (the `wasm-deps` target builds
-       it; it is linked at the emcc step). Without this, `--enable-pb`
-       (needed for `SCHEME_LIBFFI=yes`) fails configure with "unable to
-       link to libffi". No effect off emscripten. (The kernel compile
-       still needs `ffi.h` on `CPPFLAGS` -- the `wasm-deps` target builds
-       the wasm libffi and `add-scheme-kernel-config` points at its
-       `install/include`.)
-
-   **Deferred: upgrade the in-tree libffi to 3.5.x.** The `wasm-deps`
-   driver downloads and builds libffi 3.5.2 from upstream because the
-   libffi copies vendored in this repo (`racket/src/bc/foreign/libffi`,
-   and Chez's bundled copy) are 3.4.x, which uses Emscripten JS-library
-   names (`generateFuncType`, `uleb128Encode`) that newer emsdk renamed,
-   so they don't cross-build under a current emsdk. Once the vendored
-   libffi is updated to 3.5.x upstream, the `wasm-deps` libffi recipe's
-   tarball download could be dropped in favor of the in-tree source.
-   That bump belongs upstream (it affects the native BC/Chez builds too),
-   not on this branch.
-
-   Branch-local build machinery (probably stays on the branch, not
-   upstreamed): the `CONFIGURE_WRAPPER` knob (top-level `Makefile`,
-   `main.zuo`, `racket/src/lib.zuo`) that wraps each `configure` with
-   `emconfigure`, and the `EMSCRIPTEN`-gated skips in `cs/c/build.zuo`.
-   Send the conditional fixes above upstream so this branch stops
-   drifting from master.
+5. **Remaining upstream wish list.** Racket and Chez Scheme need no patches. What
+   would simplify `build/em-build.rkt` further: detecting content changes in files
+   named by `EM_LDFLAGS`, and the `rktboot` problem described in "Host Racket and
+   host Chez Scheme". The `racket/draw` fixes in `package-patches/draw-lib` belong
+   in that package's repository.
 
 ### Lower priority
 
 1. Profile and trim the **browser** shell's startup and asset
-   download (the ~26 MB wasm + ~87 MB data is fine for node but
+   download (the ~100 MB `racket-web.wasm`, ~28 MB with Brotli, is fine for node but
    heavy for the web): compression, streaming instantiation, lazy
    `/collects`.
 2. (Stretch) Emscripten linear-memory prewarm snapshot — only if a
-   sub-second cold start is needed; see the *Open* section.
-3. **Re-home the `web-repl` helpers once the surfaces stabilize.** They
-   exist as a collection (`racket/collects/web-repl/`, shipped by the
-   automatic `/collects` preload; see "A `web-repl` helper
-   collection") but that placement is provisional -- dropping helpers
-   straight into core `collects` is the "works now" route, not
-   necessarily where they belong long-term (a distributed package on
-   the catalog? folded into a `web`/`net` collection? co-located with
-   the typed DOM protocol when that lands?). Revisit when the browser
-   surface API firms up; until then `racket/collects/web-repl/` is the
-   one home for the helpers to evolve in.
+   sub-second cold start is needed.

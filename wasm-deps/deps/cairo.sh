@@ -50,6 +50,7 @@ DEP_LINK_FLAGS=(-lcairo)
 # build.sh runs); the `[TBR]` filter keeps text/bss/rodata external
 # definitions (i.e., the public API and constant tables Racket may
 # reach by name).
+DEP_FFI_LIBS=(libcairo)
 DEP_SYMBOLS_MODE=scrape
 # Cairo's internal helpers are named `_cairo_*` (a Cairo convention,
 # not a macOS BSD nm prefix). Filter for public API (`^cairo_`,

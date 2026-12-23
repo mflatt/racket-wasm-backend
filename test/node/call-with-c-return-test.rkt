@@ -6,9 +6,9 @@
 ;; trampoline's call_indirect uses the fixnum-encoded table slot (T*4) instead
 ;; of T, so it traps with `function signature mismatch`.
 ;;
-;; Run (no rebuild needed -- uses the existing clone runtime):
+;; Run (no rebuild needed -- uses the most recently built runtime):
 ;;   tail -n +2 test/node/call-with-c-return-test.rkt \
-;;     | node .work/racket/racket/src/build/cs/c/wasm/racket.js
+;;     | node .work/runtime/racket.js
 ;;
 ;; (tail -n +2 strips the #lang line; the REPL reads top-level forms.)
 

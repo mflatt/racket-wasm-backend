@@ -66,7 +66,7 @@ async function main() {
     // The frame paints its drawn controls onto a light-gray (236) surface, so
     // count *ink* pixels -- ones that differ from the background by more than a
     // little -- to confirm the controls (text, button border, check) rendered.
-    const painted = await page.$eval('#frame', (cv) => {
+    const painted = await page.$eval('.stage canvas', (cv) => {
       const ctx = cv.getContext('2d');
       const { data } = ctx.getImageData(0, 0, cv.width, cv.height);
       let ink = 0;
@@ -85,7 +85,7 @@ async function main() {
     // transparent canvas records its drawing rather than filling a bitmap, so the
     // backing flush handed an empty bitmap and the button stayed blank until a
     // click forced a redraw.
-    const swInk = await page.$eval('#frame', (cv) => {
+    const swInk = await page.$eval('.stage canvas', (cv) => {
       const ctx = cv.getContext('2d');
       const { data, width } = ctx.getImageData(0, 0, cv.width, cv.height);
       let ink = 0;
@@ -105,7 +105,7 @@ async function main() {
     // gauge/slider/list-box). Click each and wait for the callback's printf.
     // Each click round-trips page -> GUI ring -> pump -> frame -> panel ->
     // control -> callback. Coordinates are canvas px (offsetX/offsetY), 1:1.
-    const box = await page.locator('#frame').boundingBox();
+    const box = await page.locator('.stage canvas').boundingBox();
     const clickAndWait = async (dx, dy, text) => {
       await page.mouse.click(box.x + dx, box.y + dy);
       try {
@@ -139,23 +139,25 @@ async function main() {
     try {
       await page.locator('#log').filter({ hasText: 'dialog: opening' }).waitFor({ timeout: 15_000 });
       await page.waitForTimeout(500);
-      const ds = await page.$eval('#frame', (cv) => ({ w: cv.width, h: cv.height }));
+      // The dialog is a window of its own, so it gets a second canvas
+      const ds = await page.$eval('.stage canvas:last-of-type', (cv) => ({ w: cv.width, h: cv.height }));
       process.stderr.write(`dialog canvas: ${ds.w}x${ds.h}\n`);
       dialogOpened = ds.w === 220 && ds.h === 110;
     } catch {}
     await page.locator('.stage').screenshot({ path: `${o.shotPrefix}-4-dialog.png` });
 
     // Click the dialog's centre to hit the stretchy Close button, then confirm
-    // the modal show returned (parent prints "dialog: closed") and the canvas
-    // grew back to the frame size.
-    const dbox = await page.locator('#frame').boundingBox();
-    await page.mouse.click(dbox.x + dbox.width / 2, dbox.y + dbox.height / 2);
+    // the modal show returned (parent prints "dialog: closed") and only the
+    // frame's canvas is left.
+    // (A locator's `click` goes to the centre, and scrolls it into view.)
+    await page.locator('.stage canvas').last().click();
     let dialogClosed = false;
     try {
       await page.locator('#log').filter({ hasText: 'dialog: closed' }).waitFor({ timeout: 15_000 });
       await page.waitForTimeout(400);
-      const fs = await page.$eval('#frame', (cv) => ({ w: cv.width, h: cv.height }));
-      dialogClosed = fs.w === 360 && fs.h === 720;
+      const fs = await page.$eval('.stage canvas', (cv) => ({ w: cv.width, h: cv.height }));
+      dialogClosed = fs.w === 360 && fs.h === 720 &&
+        await page.locator('.stage canvas').count() === 1;
     } catch {}
     const dialog = dialogOpened && dialogClosed;
 
@@ -163,8 +165,7 @@ async function main() {
     // Click it to focus, then type "hello" -- each keystroke is forwarded into
     // the GUI ring as EVT_KEY_DOWN, routed to the focused canvas, and inserted by
     // text%.on-char. The demo's logging-text% prints the buffer on each edit.
-    const rebox = await page.locator('#frame').boundingBox();
-    await page.mouse.click(rebox.x + 180, rebox.y + 650);
+    await page.locator('.stage canvas').first().click({ position: { x: 180, y: 650 } });
     await page.waitForTimeout(200);
     await page.keyboard.type('hello', { delay: 60 });
     let editor = false;

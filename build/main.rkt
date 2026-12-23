@@ -5,14 +5,13 @@
 ;;
 ;; Subcommands:
 ;;   sync                      clone/fast-forward upstream to the pinned commit
-;;   apply [--check]           apply patches/ + overlay/ into the clone
 ;;   app <dir> [opts]          build a custom app from <dir>/app.rkt -> <dir>/dist
 ;;                             (the IDE is just an app: `app apps/ide`)
 ;;   package [<dir>] [opts]    emit a distributable binary package (runtime set +
 ;;                             metadata + .tar.gz) for <dir>'s config (default IDE)
 ;;   cross-sdk [<dir>] [opts]  emit a standalone cross-compiler SDK (retarget files
-;;                             + tpb32l cross-root + .tar.gz) -- emsdk-free; lets a
-;;                             same-version host racket cross-build new packages
+;;                             + tpb32l cross-root + .tar.gz); lets a same-version
+;;                             host racket cross-build new packages, emsdk-free
 ;;   cross-install --sdk <dir> --share-data <path> --dest <dir> [--racket <p>]
 ;;                 [--work <d>] [--catalog <d>] [--local <dir>]... <catalog-name>...
 ;;                             fetch + cross-compile package(s) for tpb32l with a
@@ -22,16 +21,17 @@
 ;;                             args = catalog names; --local <dir> = a local package
 ;;                             source dir; --catalog <d> = the persistent built-
 ;;                             package catalog dir (default: under --work).
-;;   pack-pkgs                 repack the browser package data file (share.data)
-;;                             from the already-installed tree -- no emcc relink
+;;   pack-pkgs                 repack the base package data file (share.data) and
+;;                             refresh the IDE's dist/ -- no emcc relink
 ;;   serve <dir> [port]        COOP/COEP server over <dir> (e.g. an app's dist/)
-;;   clean                     remove the cloned tree (.work/racket)
+;;   clean                     remove the cloned tree and Racket's build
+;;                             (.work/{racket,build}), but not deps or caches
 ;;
 ;; build options:
 ;;   --pkgs "<p1 p2 ...>"   packages to install (default from config.rkt)
 ;;   --wasm-deps "<d ...>"  native dep selection ("draw" alias) (default from config)
-;;   --scheme <path>        native threaded host Chez (else resolve/build)
-;;   --racket <path>        same-version host Racket (else resolve)
+;;   --scheme <path>        native host Chez that matches --racket (else find/build)
+;;   --racket <path>        host Racket, same version as the pin (else in PATH)
 ;;
 ;; app / build options:
 ;;   --runtime <pkg-dir>    assemble against a prebuilt binary package (no clone/
@@ -43,7 +43,6 @@
          "config.rkt"
          "util.rkt"
          "upstream.rkt"
-         "patches.rkt"
          "stages.rkt"
          "pack.rkt"
          "app.rkt"
@@ -80,9 +79,6 @@
 
 (define (cmd-sync args) (sync))
 
-(define (cmd-apply args)
-  (apply-delta #:check-only? (and (member "--check" args) #t)))
-
 ;; Build a custom app: `app <dir> [--dest <dir>] [--scheme <p>] [--racket <p>]`.
 ;; <dir>/app.rkt provides `app` (a hash); output lands in <dir>/dist (or --dest).
 (define (cmd-app args)
@@ -115,8 +111,8 @@
 
 ;; Emit a standalone cross-compiler SDK: `cross-sdk [<app-dir>] [--dest <dir>]
 ;; [opts]`. Default app = the IDE; default dest = <app-dir>/cross-sdk. Builds the
-;; cross-compiler + tpb32l cross-root emsdk-free (no --runtime / --force: the SDK
-;; is its own from-scratch artifact) and writes the dir + a sibling .tar.gz.
+;; cross-compiler + tpb32l cross-root (no --runtime / --force: the SDK is its own
+;; from-scratch artifact) and writes the dir + a sibling .tar.gz.
 (define (cmd-cross-sdk args)
   (define-values (dir rest)
     (if (or (null? args) (string-prefix? (car args) "--"))
@@ -161,12 +157,10 @@
           (when (string-prefix? (car as) "--") (error 'cross-install "unknown option: ~a" (car as)))
           (loop (cdr as) sdk share-data dest racket work catalog (cons (car as) pkgs) locals)])])))
 
-;; Repack only the browser package data file (share.data/share.data.js) from
-;; the already-installed share/pkgs tree, then refresh the IDE's dist/. The
-;; point of the split: this avoids the emcc relink, so changing packages is
-;; cheap.
+;; Repack only the base package data file (share.data/share.data.js), then
+;; refresh the IDE's dist/ from the most recent build, without a relink.
 (define (cmd-pack-pkgs args)
-  (pack-packages #:dest (clone-wasm-out) #:cross-root clone-dir)
+  (pack-packages #:dest runtime-out-dir)
   (collect-outputs #:dest (build-path ide-app-dir "dist")))
 
 (define (parse-serve-args args)
@@ -192,14 +186,14 @@
   (run "racket" #:dir path #:args (list (path->string serve.rkt) port)))
 
 (define (cmd-clean args)
-  (when (directory-exists? clone-dir)
-    (info-msg "removing ~a" clone-dir)
-    (delete-directory/files clone-dir))
+  (for ([dir (in-list (list clone-dir em-build-dir))]
+        #:when (directory-exists? dir))
+    (info-msg "removing ~a" dir)
+    (delete-directory/files dir))
   (info-msg "clean done"))
 
 (define commands
   (list (cons "sync" cmd-sync)
-        (cons "apply" cmd-apply)
         (cons "app" cmd-app)
         (cons "package" cmd-package)
         (cons "cross-sdk" cmd-cross-sdk)

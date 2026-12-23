@@ -9,8 +9,8 @@
  * return / crash, which is the right "not implemented" signal until
  * we add the real library.
  *
- * Used together with wasm_extras.inc hand-written Sforeign_symbol
- * lines that bind missing names to wasm_unimplemented_stub. Each new
+ * Used together with hand-written Sforeign_symbol
+ * lines in em-foreign.c that bind missing names to wasm_unimplemented_stub. Each new
  * load-time failure (`could not find export from foreign library`)
  * gets added there as it's hit -- no compile-time list to maintain.
  */

@@ -33,7 +33,7 @@
  * the buffer to either be transferable or structured-cloned. ArrayBuffer
  * copy + transfer is the fast path (no JSON, no per-pixel JS work).
  *
- * Registered with Sforeign_symbol via wasm_extras.inc, reachable from
+ * Registered with Sforeign_symbol via em-foreign.c, reachable from
  * Racket through `(ffi/unsafe/vm)`'s `vm-eval` + Chez `foreign-procedure`.
  */
 

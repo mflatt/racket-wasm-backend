@@ -5,17 +5,15 @@
 # its output. The .rkt file itself only PRINTS its result (it never exits
 # non-zero), so this wrapper is what turns it into a pass/fail gate for CI.
 #
-# Runs against the orchestrator's clone (.work/racket) by default; point
-# RACKET_WASM_CLONE at a different built tree to override. The clone's node
-# racket.js exists iff a COLD build happened -- which is exactly when the FFI
-# linkage (wasm-deps/delta) could have changed. On a warm cache-hit build the
-# clone is absent and the runtime is byte-identical to a prior green run, so we
-# skip (exit 0) rather than chase the package-agnostic node files out of the
-# content-addressed runtime cache.
+# Runs the most recently built runtime (.work/runtime/racket.js) by default;
+# set RACKET_WASM_JS to override. That runtime exists iff a COLD build happened --
+# which is exactly when the FFI linkage (wasm-deps, C glue) could have changed.
+# On a warm cache-hit build it is absent and the cached runtime is
+# byte-identical to a prior green run, so we skip (exit 0).
 #
 # Usage:
 #   ./run-draw-stack.sh
-#   RACKET_WASM_CLONE=/path/to/built/clone ./run-draw-stack.sh
+#   RACKET_WASM_JS=/path/to/racket.js ./run-draw-stack.sh
 #
 # Exits 0 on pass (or warm skip); non-zero on a missing/failed FFI stack.
 
@@ -23,17 +21,15 @@ set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$here/../.." && pwd)"
-clone="${RACKET_WASM_CLONE:-$repo_root/.work/racket}"
-
-racket_js="$clone/racket/src/build/cs/c/wasm/racket.js"
+racket_js="${RACKET_WASM_JS:-$repo_root/.work/runtime/racket.js}"
 test_rkt="$here/draw-stack-test.rkt"
 
 if [ ! -f "$racket_js" ]; then
-  if [ -n "${RACKET_WASM_CLONE:-}" ]; then
+  if [ -n "${RACKET_WASM_JS:-}" ]; then
     echo "racket.js not built: $racket_js" >&2
     exit 1
   fi
-  echo "draw-stack: SKIP (no clone runtime at $racket_js -- warm cache build, FFI stack unchanged)"
+  echo "draw-stack: SKIP (no runtime at $racket_js -- warm cache build, FFI stack unchanged)"
   exit 0
 fi
 [ -f "$test_rkt" ] || { echo "missing $test_rkt" >&2; exit 1; }
@@ -47,11 +43,11 @@ if [ "$status" -ne 0 ]; then
   exit 1
 fi
 
-# What we can assert against the package-agnostic NODE base runtime (which bakes
-# PKGS=, so the draw-lib *collection* isn't present -- the test's
+# What we can assert against the package-agnostic NODE base runtime (where the
+# draw-lib *collection* isn't present -- the test's
 # `dynamic-require racket/draw/unsafe/...` lines error here, which is expected
 # and benign): the cairo native lib is linked and drives a real surface paint.
-#   - `cairo: #<ffi-lib>` proves ffi-lib + the rktio static-symbol shim resolve.
+#   - `cairo: #<ffi-lib>` proves ffi-lib finds a linked library that em-foreign.c declares.
 #   - `40 80 ff ff` is the read-back pixel from an actual
 #     cairo_image_surface_create_for_data + paint + flush -- end-to-end FFI proof.
 fail=0

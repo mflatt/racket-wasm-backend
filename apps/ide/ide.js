@@ -39,7 +39,7 @@
  *     live run first.
  *
  * Shares all of the worker/ring/canvas/DOM-RPC plumbing with the pages it
- * replaces; see shell-worker.js, wasmfs-stdin.js, wasmfs-console.js,
+ * replaces; see shell-worker.js,
  * wasm_shell_io.c, wasm_canvas.c, wasm_dom.c.
  */
 (function () {
@@ -395,7 +395,7 @@
   var inBase = 0, inCap = 0;
   var outBase = 0, outCap = 0;
   var outHead = 0;
-  var stateBase = 0;   // io-state flag index (set by wasmfs-stdin.js)
+  var stateBase = 0;   // io-state flag index (set by shell-worker.js)
   var ioWaiting = -1;  // last reflected flag value (-1 = not yet known)
   var pollHandle = 0;
   var encoder = new TextEncoder();

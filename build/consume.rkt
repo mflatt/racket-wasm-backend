@@ -388,7 +388,7 @@
 ;; catalog packages `pkg-names`; (2) a final consume installs `pkg-names` FROM that
 ;; catalog (selecting just this app's closure) plus the local package dirs
 ;; `local-pkgs` by `--copy` (locals stay source), harvests the tpb32l delta, and
-;; extends `existing-data`'s bytecode + `/share/links.rktd` into `dest`/
+;; extends `existing-data`'s bytecode + links.rktd into `dest`/
 ;; share.data{,.js}. `racket` is an explicit host Racket (else resolved) and MUST
 ;; match the SDK's recorded racket-version. `work` is the final-pass scratch (kept
 ;; if supplied, to reuse the hostzo/xtgt compile shadows). `catalog-dir` is the
@@ -418,11 +418,7 @@
   (define cross-links (build-path cross-root "share" "links.rktd"))
   (define cross-lib  (build-path cross-root "lib"))
   (define sys-rktd   (build-path cross-lib "system.rktd"))
-  ;; The base in-tree pkgs the cross-root's links reference as `(up up #"pkgs" X)`
-  ;; -- resolved relative to <cross-root>/share, i.e. at <sdk>/pkgs (shipped by
-  ;; cross-sdk-layout). Required so the base packages register as installed.
-  (define intree-pkgs (build-path sdk "pkgs"))
-  (for ([f (in-list (list cc-dir cross-pkgs cross-links sys-rktd intree-pkgs))])
+  (for ([f (in-list (list cc-dir cross-pkgs cross-links sys-rktd))])
     (unless (or (directory-exists? f) (file-exists? f))
       (error 'cross-install "SDK at ~a is missing ~a" sdk f)))
   (define racket (resolve-host-racket racket-opt))
@@ -513,24 +509,25 @@
   ;; --- merge collection links + extend share.data -------------------------
   (define links-additions
     (for/list ([np (in-list new-pkgs)]) (pkg-link-entry (cdr np) (car np))))
+  (define links-vpath (string-append runtime-share-vpath "/links.rktd"))
   (define old-links
-    (let ([b (data-package-file-bytes #:data data #:js data-js "/share/links.rktd")])
+    (let ([b (data-package-file-bytes #:data data #:js data-js links-vpath)])
       (if b (with-input-from-bytes b read) '())))
   (define merged-links
     (append links-additions
             (filter (lambda (e) (not (member e links-additions))) old-links)))
   (define links-tmp (build-path work "links.rktd"))
   (call-with-output-file links-tmp #:exists 'replace (lambda (o) (writeln merged-links o)))
-  ;; Each new package's files map to `/share/pkgs/<name>/...` (the wholesale
+  ;; Each new package's files map to `/racket/share/pkgs/<name>/...` (the wholesale
   ;; preload vpath the base tree already uses); plus the merged links file.
   (define add-files
     (cons
-     (cons "/share/links.rktd" links-tmp)
+     (cons links-vpath links-tmp)
      (for*/list ([np (in-list new-pkgs)]
                  [p (in-directory (cdr np))]
                  #:when (file-exists? p))
        (define rel (find-relative-path (real (cdr np)) (real p)))
-       (cons (string-append "/share/pkgs/" (car np) "/"
+       (cons (string-append runtime-share-vpath "/pkgs/" (car np) "/"
                             (string-join (map path->string (explode-path rel)) "/"))
              p))))
   (make-directory* (->path dest))

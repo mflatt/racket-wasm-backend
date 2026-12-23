@@ -1,6 +1,6 @@
 #lang racket/base
 ;; http-get -- synchronous HTTP GET from the runtime worker via a
-;; blocking XHR on the page side (racket/src/cs/c/wasm_http.c). Returns
+;; blocking XHR on the page side (runtime-glue/c/wasm_http.c). Returns
 ;; two values: the HTTP status (integer) and the response body (bytes).
 ;;
 ;;   (define-values (status body) (http-get "https://api.github.com/zen"))

@@ -208,7 +208,7 @@
 
 ;; Load an app manifest and emit a standalone, *package-blank* cross-compiler SDK
 ;; into `dest` (default <app-dir>/cross-sdk): the cross-compiler retarget files +
-;; the base `tpb32l` cross-root, built emsdk-free. The SDK carries no app
+;; the base `tpb32l` cross-root. The SDK carries no app
 ;; packages (a consumer adds them via cross-install), so only the manifest's
 ;; native-dep profile (`wasm-libs`) is read.
 (define (cross-sdk-app-manifest app-dir

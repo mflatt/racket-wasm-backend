@@ -1,7 +1,7 @@
 #lang racket/base
 ;; dom-eval -- synchronous DOM RPC. Ships a UTF-8 JS source string to
 ;; the page, which evals it on its next animation frame and returns the
-;; stringified result (racket/src/cs/c/wasm_dom.c). Worker-only: under
+;; stringified result (runtime-glue/c/wasm_dom.c). Worker-only: under
 ;; node there is no page to service the command and the call hangs.
 ;;
 ;;   (dom-eval "document.title")

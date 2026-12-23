@@ -170,6 +170,7 @@ open(path, "w").write(src)
 PYEOF
   fi
 }
+DEP_FFI_LIBS=(libglib-2.0 libgmodule-2.0 libgobject-2.0 libgio-2.0)
 DEP_SYMBOLS_MODE=scrape
 # GLib's public symbols use g_, G_, _g_ prefixes; we want the public
 # g_* set (and a few G_-prefixed constants that show up as TBR). Skip

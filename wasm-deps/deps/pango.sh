@@ -181,6 +181,7 @@ PYEOF
   fi
 }
 
+DEP_FFI_LIBS=(libpango-1.0 libpangoft2-1.0 libpangocairo-1.0)
 DEP_SYMBOLS_MODE=scrape
 DEP_SYMBOLS_SCRAPE='for f in lib/libpango-1.0.a lib/libpangocairo-1.0.a lib/libpangoft2-1.0.a; do
     if [ -f "$f" ]; then llvm-nm --defined-only --extern-only "$f" 2>/dev/null || true; fi

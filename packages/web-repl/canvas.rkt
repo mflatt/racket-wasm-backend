@@ -1,6 +1,6 @@
 #lang racket/base
 ;; Raw pixel-buffer-to-canvas blits. Each posts { type:"canvas", id, w, h,
-;; pixels } from the runtime worker to the page (racket/src/cs/c/
+;; pixels } from the runtime worker to the page (runtime-glue/c/
 ;; wasm_canvas.c); the page's surface renders it via putImageData. Returns 0
 ;; in the browser worker, -1 under node / anywhere `self.postMessage` is
 ;; unavailable.

@@ -45,3 +45,26 @@ test('racket/draw renders an inline canvas via web-repl/display-bm', async ({ pa
   );
   await expect.poll(() => canvasCount(page)).toBeGreaterThan(before);
 });
+
+test('places: a place runs, communicates, and prints', async ({ page }) => {
+  await gotoIde(page);
+  const out = await loadAndRun(page, `#lang racket/base
+(require racket/place)
+(call-with-output-file "/tmp/worker.rkt" #:exists 'replace
+  (lambda (o)
+    (write '(module worker racket/base
+              (require racket/place)
+              (provide go)
+              (define (go ch)
+                (printf "printed in place\\n")
+                (flush-output)
+                (place-channel-put ch (* 2 (place-channel-get ch)))))
+           o)))
+(define p (dynamic-place (string->path "/tmp/worker.rkt") 'go))
+(place-channel-put p 21)
+(printf "place says ~a\\n" (place-channel-get p))
+(void (place-wait p))
+`);
+  expect(out).toContain('place says 42');
+  expect(out).toContain('printed in place');
+});

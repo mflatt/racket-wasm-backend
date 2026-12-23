@@ -29,6 +29,7 @@ DEP_BUILD_ARGS=(
 )
 DEP_INSTALL_LIB=libharfbuzz.a
 DEP_LINK_FLAGS=(-lharfbuzz)
+DEP_FFI_LIBS=(libharfbuzz)
 DEP_SYMBOLS_MODE=scrape
 DEP_SYMBOLS_SCRAPE='llvm-nm --defined-only --extern-only lib/libharfbuzz.a 2>/dev/null \
   | awk "\$2 ~ /^[TBR]\$/ && \$3 ~ /^hb_/ {print \$3}" \

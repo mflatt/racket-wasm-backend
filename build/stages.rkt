@@ -1,92 +1,35 @@
 #lang racket/base
-;; The cross-build sequence. Hybrid model: the delicate in-tree interleave
-;; (wasm-deps -> kernel build -> pkg install -> wasm-setup -> emcc link) lives in
-;; the patched main.zuo / cs/c/build.zuo `wasm` target, which is the proven path.
-;; This module owns the *outside* of that: ensure clone+delta, resolve host
-;; toolchains, invoke `make wasm` with the buildit.sh-equivalent variables, and
-;; collect the outputs into dist/.
+;; The build sequence: ensure the clone, resolve host toolchains, run Racket's
+;; Emscripten build (em-build.rkt), and assemble outputs into dist/, with a cache
+;; for each layer.
 (require racket/file
          racket/path
          racket/string
          "config.rkt"
          "util.rkt"
          "upstream.rkt"
-         "patches.rkt"
          "toolchain.rkt"
+         "em-build.rkt"
          "cache.rkt"
          "metadata.rkt"
          "licenses.rkt"
          "pack.rkt"
          "consume.rkt")
 
-(provide build-runtime build-package collect-outputs make-wasm
+(provide build-runtime build-package collect-outputs
          build-cross-sdk package-cross-sdk)
 
-(define (emsdk-ready?)
-  (and (find-executable-path "emcc")
-       (find-executable-path "emconfigure")))
-
-(define (require-emsdk!)
-  (unless (emsdk-ready?)
-    (error 'build
-           (string-append "emcc/emconfigure not on PATH. Source the emsdk first:\n"
-                          "  source <emsdk>/emsdk_env.sh\n"
-                          "then re-run."))))
-
-;; Run `make wasm` (or another target) in the clone root, mirroring buildit.sh.
-;; `local-pkgs` is a space-joined string of absolute local-package source dirs;
-;; main.zuo's install-base-pkgs `--copy`-installs them into share/pkgs.
-;;
-;; `pre-js`/`post-js`/`extern-pre-js` are the app's emcc link-JS files (lists of
-;; absolute paths); `app-target` ('node/'browser) is the surface they target. They
-;; flow as the LINK_*_JS / APP_TARGET make vars -> main.zuo (propagation) ->
-;; cs/c/build.zuo's `wasm` link, which appends them to the targeted surface only.
-;; Like LOCAL_PKGS, these vars are shell-split downstream, so the paths must not
-;; contain spaces.
-(define (make-wasm #:target [target "wasm"]
-                   #:scheme scheme #:racket racket
-                   #:pkgs pkgs #:wasm-deps wasm-deps #:local-pkgs [local-pkgs ""]
-                   #:pre-js [pre-js '()] #:post-js [post-js '()]
-                   #:extern-pre-js [extern-pre-js '()] #:app-target [app-target 'browser]
-                   #:emcc-flags [emcc-flags ""])
-  ;; SETUP_MACHINE_FLAGS mirrors buildit.sh's `-MCR \`pwd\`/build/zo:` with pwd =
-  ;; the make working dir (the clone root).
-  (define setup-flags
-    (string-append "-MCR " (path->string (path->complete-path clone-dir)) "/build/zo:"))
-  ;; A list of paths -> the space-joined absolute-path string the LINK_*_JS make
-  ;; vars want ("" = none).
-  (define (join-paths xs)
-    (string-join (map (lambda (p) (path->string (path->complete-path p))) xs) " "))
-  (info-msg "make ~a  (PKGS=~s WASM_DEPS=~s LOCAL_PKGS=~s APP_TARGET=~s)"
-            target pkgs wasm-deps local-pkgs app-target)
-  (run "make" #:dir clone-dir
-       #:args (list target
-                    (string-append "SCHEME=" scheme)
-                    (string-append "RACKET=" racket)
-                    (string-append "PKGS=" pkgs)
-                    (string-append "WASM_DEPS=" wasm-deps)
-                    ;; The native-dep recipe sources live repo-side; cs/c/
-                    ;; build.zuo's `wasm-deps` target runs them from here.
-                    ;; Hashed into the build key (cache.rkt wasm-deps-src-dir).
-                    (string-append "WASM_DEPS_SRC_DIR="
-                                   (path->string (path->complete-path wasm-deps-src-dir)))
-                    (string-append "LOCAL_PKGS=" local-pkgs)
-                    (string-append "LINK_PRE_JS=" (join-paths pre-js))
-                    (string-append "LINK_POST_JS=" (join-paths post-js))
-                    (string-append "LINK_EXTERN_PRE_JS=" (join-paths extern-pre-js))
-                    (string-append "APP_TARGET=" (symbol->string (normalize-target app-target)))
-                    ;; The built-in link JS glue (wasmfs-stdin/console/node-*.js)
-                    ;; lives repo-side; cs/c/build.zuo's `wasm` link reads it from
-                    ;; here. Hashed into the build key (cache.rkt link-glue-names).
-                    (string-append "RUNTIME_GLUE_DIR="
-                                   (path->string (path->complete-path runtime-glue-dir)))
-                    (string-append "EMCC_EXTRA_FLAGS=" emcc-flags)
-                    (string-append "SETUP_MACHINE_FLAGS=" setup-flags))))
+;; Returns the host toolchains as (values scheme racket), and makes sure that the
+;; clone is ready.
+(define (ensure-toolchain! scheme-opt racket-opt)
+  (ensure-synced!)
+  (define racket (resolve-host-racket racket-opt))
+  (values (resolve-host-scheme racket scheme-opt) racket))
 
 ;; The runtime set (link products + the separate package payload share.data*)
 ;; is `runtime-output-names` (config.rkt) -- shared with the cache so the cached
 ;; set and the collected set can't drift. share.data / share.data.js are produced
-;; by `pack-share-data` (build/pack.rkt, a pure-Racket file_packager), not the
+;; by `pack-packages` (build/pack.rkt, a pure-Racket file_packager), not the
 ;; link -- see that module and build-wasm.md "Packages as a separate data file".
 
 ;; Host-side glue for the *browser* surface, copied from the repo (runtime-glue/)
@@ -96,13 +39,13 @@
 (define browser-glue-files '("shell-worker.js"))
 
 ;; The package payload (share.data + share.data.js) is built as a SEPARATE data
-;; file by `pack-share-data` (build/pack.rkt) -- a pure-Racket file_packager, no
+;; file by `pack-packages` (build/pack.rkt) -- a pure-Racket file_packager, no
 ;; emsdk -- instead of baking the package tree into the emcc link. This decouples
 ;; package changes from the (expensive) relink: re-install packages and re-run
 ;; pack, no emcc link needed. Both surfaces consume it -- the browser via
 ;; importScripts in shell-worker.js, node via node-load-share.js's indirect-eval.
 
-;; Assemble dist/: the runtime binaries from the clone's link output, the
+;; Assemble dist/: the runtime binaries from the link output, the
 ;; host-side glue from the repo, and a page surface from the repo. `target`
 ;; selects which surface's runtime ships (browser = racket-web.* + share.data*;
 ;; node = racket.*), defaulting to browser. The surface dir defaults to the IDE
@@ -111,7 +54,7 @@
 (define (collect-outputs #:dest        [dest (build-path ide-app-dir "dist")]
                          #:surface-dir [surface-dir (build-path ide-app-dir "public")]
                          #:target      [target 'browser]
-                         #:runtime-src [runtime-src (clone-wasm-out)]
+                         #:runtime-src [runtime-src runtime-out-dir]
                          #:runtime-srcs [runtime-srcs #f])
   ;; The runtime files may come from one dir (the clone / a package) or be split
   ;; across several (the package-agnostic binaries cache + the package payload
@@ -213,8 +156,7 @@
 ;; emsdk-free payload layer -- no emcc relink. See build-wasm.md.
 
 ;; Build (or cache-hit) the package-agnostic runtime for (wasm-deps, link-js,
-;; target): `make wasm` with PKGS= and LOCAL_PKGS=, then pack the package-AGNOSTIC
-;; base `share.data` (the clone's core package tree, emsdk-free) alongside the
+;; target), then pack the package-AGNOSTIC base `share.data` alongside the
 ;; binaries. Both are package-agnostic, so the whole set caches under base-key and
 ;; serves every app on that native-dep/link profile -- the app's packages are
 ;; layered on later by the clone-free consume (build/consume.rkt). Returns the
@@ -231,20 +173,16 @@
      (let ([m (read-build-metadata (cache-dir-for base-key))]) (and m (hash-ref m 'racket-version #f)))]
     [else
      (require-emsdk!)
-     (unless (directory-exists? (build-path clone-dir ".git")) (sync))
-     (apply-delta)
-     (define scheme (resolve-host-scheme scheme-opt))
-     (define racket (resolve-host-racket racket-opt))
-     (make-wasm #:scheme scheme #:racket racket #:pkgs "" #:wasm-deps wasm-deps
-                #:local-pkgs ""
-                #:pre-js pre-js #:post-js post-js #:extern-pre-js extern-pre-js
-                #:app-target target
-                #:emcc-flags emcc-flags)
-     ;; Pack the package-agnostic base share.data from the clone's core tree
-     ;; (emsdk-free; the consume extends THIS later). Then cache binaries + base
-     ;; payload together under base-key.
-     (pack-packages #:dest (clone-wasm-out) #:cross-root clone-dir)
-     (snapshot-runtime! base-key (clone-wasm-out))
+     (define-values (scheme racket) (ensure-toolchain! scheme-opt racket-opt))
+     (build-em-runtime! #:scheme scheme #:racket racket #:wasm-deps wasm-deps
+                        #:app-target target
+                        #:pre-js pre-js #:post-js post-js #:extern-pre-js extern-pre-js
+                        #:emcc-flags emcc-flags)
+     ;; Pack the package-agnostic base share.data, which the consume extends
+     ;; later. Then cache binaries + base payload together under base-key.
+     (ensure-base-packages! racket)
+     (pack-packages #:dest runtime-out-dir)
+     (snapshot-runtime! base-key runtime-out-dir)
      ;; Collect the license tree into the base cache while the clone + dep
      ;; sources are warm (keyed by base-key = wasm-deps+delta). collect-outputs
      ;; copies it into dist/ from here, so it survives cache hits.
@@ -254,11 +192,9 @@
      rv]))
 
 ;; Build (or cache-hit) the pure cross-compiler SDK for (delta, wasm-deps): the
-;; `cross-sdk` artifact (retarget files + tpb32l cross-root + in-tree pkgs), built
-;; emsdk-free via `build-cross-sdk` and cached under sdk-key. The app's packages
+;; `cross-sdk` artifact (retarget files + tpb32l cross-root), built via
+;; `build-cross-sdk` and cached under sdk-key. The app's packages
 ;; are NOT in it -- they are cross-installed against it. Returns the SDK dir.
-;; Needs a warm clone (the cross-sdk cannot cold-bootstrap); the preceding base
-;; build warms it.
 (define (ensure-sdk! sdk-key #:wasm-deps wasm-deps
                      #:scheme scheme-opt #:racket racket-opt #:force? force?)
   (define sdk-dir (sdk-cache-dir-for sdk-key))
@@ -446,26 +382,23 @@
 ;; A standalone artifact (NOT part of the runtime binary package): the
 ;; cross-compiler retarget files + a cross-root of `tpb32l` dependency bytecode,
 ;; enough for a host Racket of the same version to cross-compile NEW packages
-;; for `tpb32l` with no clone and no emsdk. Producing it is a normal Racket
-;; pb/`tpb32l` cross-compile (host Chez + host Racket) -- the cross-compiler and
-;; the `tpb32l` `.zo` are emscripten-INDEPENDENT, so emsdk is never needed (and
-;; `require-emsdk!` is deliberately NOT called). See build-wasm.md and
+;; for `tpb32l` with no clone and no emsdk. Producing it does need the emsdk,
+;; since it's a step of Racket's Emscripten build. See build-wasm.md and
 ;; config.rkt `cross-sdk-layout`.
 
-;; Copy one (dest-relative . clone-source) layout entry, file or tree.
+;; Copy one (dest-relative . source) layout entry, file or tree (merging).
 (define (copy-sdk-entry! dest-root dest-rel src)
   (define dst (build-path dest-root dest-rel))
   (define-values (base name dir?) (split-path dst))
   (make-directory* base)
   (cond
-    [(directory-exists? src) (copy-directory/files src dst)]
+    [(directory-exists? src) (copy-tree src dst)]
     [(file-exists? src)      (copy-file src dst)]
     [else (error 'cross-sdk "missing SDK input (did the cross build run?): ~a" src)]))
 
-;; Collect the cross-SDK file-set (config.rkt `cross-sdk-layout`) from the clone
-;; into `dest`, write the build-metadata sidecar (kind 'cross-sdk + the host
-;; arch/version gate), and create a sibling `<dest>.tar.gz`. The clone must
-;; already hold the cross build's output (`build-cross-sdk` ensures this).
+;; Collect the cross-SDK file-set (config.rkt `cross-sdk-layout`) into `dest`, write the build-metadata sidecar (kind 'cross-sdk + the host
+;; arch/version gate), and create a sibling `<dest>.tar.gz`. The files must
+;; have been built already (`build-cross-sdk` ensures this).
 (define (package-cross-sdk #:key key #:components components #:dest dest
                            #:scheme scheme #:racket racket)
   (define dest* (->path dest))
@@ -473,7 +406,7 @@
   (make-directory* dest*)
   (for ([e (in-list (cross-sdk-layout))])
     (copy-sdk-entry! dest* (car e) (cdr e)))
-  ;; License tree, synthesized from the warm clone (ensure-sdk! guarantees it);
+  ;; License tree, from the clone;
   ;; the tar below then bundles it into the SDK archive.
   (assemble-licenses! dest* #:clone clone-dir)
   (write-build-metadata!
@@ -491,21 +424,18 @@
   (info-msg "cross-compiler SDK -> ~a (build-key ~a, host ~a)\n    archive -> ~a"
             dest* key (host-scheme-machine scheme) tgz))
 
-;; Build (emsdk-free) a *pure*, package-blank cross-compiler SDK into `dest`: the
+;; Build a *pure*, package-blank cross-compiler SDK into `dest`: the
 ;; cross-compiler retarget files + the base `tpb32l` cross-root, with NO app
-;; packages (`PKGS=`). A consumer adds packages with `cross-install`. The key is
+;; packages. A consumer adds packages with `cross-install`. The key is
 ;; (delta, wasm-deps) only, so one SDK serves every app on that native-dep profile.
 (define (build-cross-sdk #:wasm-deps wasm-deps
                          #:scheme [scheme-opt #f] #:racket [racket-opt #f]
                          #:dest dest)
   (define components (build-key-components #:pkgs "" #:wasm-deps wasm-deps #:local-pkgs '()))
   (define key (key-from-components components))
-  ;; No `require-emsdk!`: the SDK is pure `tpb32l`, no emcc anywhere.
-  (unless (directory-exists? (build-path clone-dir ".git")) (sync))
-  (apply-delta)
-  (define scheme (resolve-host-scheme scheme-opt))
-  (define racket (resolve-host-racket racket-opt))
-  (make-wasm #:target "wasm-cross-sdk" #:scheme scheme #:racket racket
-             #:pkgs "" #:wasm-deps wasm-deps #:local-pkgs "")
+  (require-emsdk!)
+  (define-values (scheme racket) (ensure-toolchain! scheme-opt racket-opt))
+  (build-em-content! #:wasm-deps wasm-deps #:scheme scheme #:racket racket)
+  (ensure-base-packages! racket)
   (package-cross-sdk #:key key #:components components #:dest dest
                      #:scheme scheme #:racket racket))
