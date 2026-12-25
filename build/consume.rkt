@@ -149,7 +149,8 @@
 ;; doc/foreign-lib steps are skipped so setup exits cleanly while emitting `.zo`.
 (define (setup-pkgs! #:racket racket #:cc-dir cc-dir #:config-etc config-etc
                      #:hostzo hostzo #:xtgt xtgt #:addon addon #:names names)
-  (info-msg "compiling package(s) for ~a: ~a" target-machine (string-join names ", "))
+  (info-msg "compiling package(s) for ~a: ~a" (cross-compiler-target-machine cc-dir)
+            (string-join names ", "))
   (define-values (lib-var lib-val) (racket-native-lib-path racket))
   (run (if (path? racket) (path->string racket) racket)
        #:env (list (cons "PLTADDONDIR" (path->string addon))
@@ -157,7 +158,7 @@
        #:args (append
                (list "-G" (path->string config-etc)
                      "-MCR" (format "~a:~a" (path->string hostzo) (path->string xtgt))
-                     "--cross-compiler" target-machine (path->string cc-dir)
+                     "--cross-compiler" (cross-compiler-target-machine cc-dir) (path->string cc-dir)
                      "-l-" "raco" "setup"
                      "--no-docs" "--no-launcher" "--no-foreign-libs" "--no-pkg-deps" "--no-install" "--no-post-install"
                      "--pkgs")
@@ -255,11 +256,12 @@
 (define (run-install #:racket racket #:cc-dir cc-dir #:config-etc config-etc
                      #:hostzo hostzo #:xtgt xtgt #:addon addon #:work work
                      #:src-args src-args #:what what #:no-setup? [no-setup? #f])
-  (info-msg "cross-installing ~a for ~a (host racket ~a, no emsdk)" what target-machine racket)
+  (info-msg "cross-installing ~a for ~a (host racket ~a, no emsdk)"
+            what (cross-compiler-target-machine cc-dir) racket)
   (define args
     (append (list "-G" (path->string config-etc)
                   "-MCR" (format "~a:~a" (path->string hostzo) (path->string xtgt))
-                  "--cross-compiler" target-machine (path->string cc-dir)
+                  "--cross-compiler" (cross-compiler-target-machine cc-dir) (path->string cc-dir)
                   "-l-" "raco" "pkg" "install"
                   ;; `--force` waives "conflicts with existing installed item":
                   ;; for a user-scope install raco scans ALL available scopes for
@@ -325,7 +327,7 @@
   (run (if (path? racket) (path->string racket) racket)
        #:args (list "-G" (path->string config-etc)
                     "-MCR" (format "~a:~a" (path->string hostzo) (path->string xtgt))
-                    "--cross-compiler" target-machine (path->string cc-dir)
+                    "--cross-compiler" (cross-compiler-target-machine cc-dir) (path->string cc-dir)
                     (path->string strip-catalog-helper)
                     (path->string staged) (path->string cat-pkgs)
                     mode-str (path->string cat-index)))

@@ -11,7 +11,7 @@ hooks that upstream's Emscripten build provides.
 > Emscripten directly (see "Cross-compiling for WebAssembly via Emscripten" in
 > its `racket/src/README.txt`), so there are no patches to Racket or Chez Scheme
 > any more. Then Chez Scheme gained the `wasm32` and `twasm32` machine types, which
-> replaced the bytecode-based `tpb32l`, and the build stopped pinning an upstream
+> replaced the bytecode-based `tpb32l` as the default, and the build stopped pinning an upstream
 > commit. Sections below that describe measurements from the patched era say so.
 
 ## Building on upstream's Emscripten support
@@ -23,6 +23,8 @@ hooks that upstream's Emscripten build provides.
   directly to WebAssembly, whether ahead of time or at run time (`eval`, the REPL,
   loading a module from source). Racket runs in a pthread (`-sPROXY_TO_PTHREAD`),
   and places are enabled. The WebAssembly engine must support tail calls.
+- A bytecode variant, `--enable-pb`, with machine type `tpb32l`; see "Choosing a
+  machine type".
 - An entry point that sets up boot files, collections, and configuration. Boot
   files and the main collections are *embedded in* `racket.wasm`
   (`--embed-file`); there is no `.data` file.
@@ -48,7 +50,7 @@ the hooks above. For a given native-dependency set, it
    `runtime-glue/c/em-foreign.c` and the deps' generated `wasm_deps.inc`. The
    wrapper has hashes of both, because upstream's build notices a change to the
    named file but not to files that it includes;
-3. runs `racket/src/cs/c/configure` from the clone in `.work/build`, recording
+3. runs `racket/src/cs/c/configure` from the clone in `.work/build-<machine>`, recording
    the arguments in a stamp so that it reconfigures only when they change;
 4. links twice with different `EM_LDFLAGS`, once for each *surface*, and copies
    each result to `.work/runtime`:
@@ -126,12 +128,39 @@ commits, set `RACKET_WASM_UPSTREAM` or put the URL or path in `upstream.local`
 (which is ignored by git). The "latest" commit is then whatever that repository has
 checked out. Uncommitted changes are not included.
 
+### Choosing a machine type
+
+`app`, `package`, and `cross-sdk` accept `--machine <type>`:
+
+- **`twasm32`** (the default) compiles all Scheme code to WebAssembly.
+- **`tpb32l`** compiles Scheme code to pb bytecode, which an interpreter in the
+  kernel runs. The core functions in the boot files are still compiled to
+  WebAssembly via C ("pbchunk").
+
+See "Performance vs. native Racket CS" for how they compare. Everything after that
+choice is the same, but note:
+
+- The machine type is a build-key component, so the runtime, SDK, catalog, and
+  payload caches are separate. Each machine type also has its own
+  `.work/build-<machine>`, so switching back and forth doesn't start over.
+  `.work/runtime` is shared and holds whichever was *linked* last (a cache hit
+  doesn't update it). To test a specific build, set `RACKET_WASM_JS`.
+- `app --runtime <pkg>` accepts the package's machine type unless `--machine` is
+  given, and `cross-install` gets the machine type from the SDK.
+- A runtime can load only `.zo` files for its own machine type, so `share.data`
+  can't be mixed between them.
+- With `tpb32l`, a foreign callback must be called in the OS-level thread that
+  created it.
+
+Sections below say `twasm32` where the point applies to whichever is selected.
+
 ### Commands
 
 | step | command |
 |---|---|
 | get the latest upstream | `racket build/main.rkt sync` (automatic only when there's no clone) |
 | build an app | `racket build/main.rkt app apps/ide [--racket ..] [--scheme ..]` |
+| build with smaller, slower code | `racket build/main.rkt app apps/ide --machine tpb32l` |
 | serve an app | `racket build/main.rkt serve apps/ide/dist 8123` |
 | run the core tests | `test/node/run-tests.sh` |
 
@@ -179,10 +208,11 @@ wasm-deps/build-deps.sh --root .work/deps --out .work/deps/out-draw --deps draw
 `racket/draw` stack (`libffi libpng pixman freetype pcre2 expat glib libjpeg-turbo
 fontconfig cairo harfbuzz pango`, in leaf→root order; fontconfig must precede
 cairo, and harfbuzz must precede pango). An app selects deps with `'wasm-libs`
-in its manifest or `--wasm-deps`. Racket itself needs none of
-them. In particular, **libffi is only for GLib** (gobject calls it), and it's added
-automatically with `glib`; `twasm32` compiles foreign calls and callbacks directly
-to WebAssembly, unlike the earlier `tpb32l` target.
+in its manifest or `--wasm-deps`. For `twasm32`, Racket itself needs none of
+them: foreign calls and callbacks are compiled directly to WebAssembly, so
+**libffi is only for GLib** (gobject calls it), and it's added automatically with
+`glib`. For `tpb32l`, Racket's kernel uses libffi, so `build/em-build.rkt` always
+adds it.
 
 Each dep is built in `<root>/build-<name>-em/`, and a manifest hash there skips
 the build when nothing changed. Two outputs go in `--out`:
@@ -534,7 +564,7 @@ The SDK contains (`build/config.rkt` `cross-sdk-layout`, collected by
   + `racket-version` as the **hard** host-compatibility gate.
 
 Production path: `build-em-content!` runs `bin/zuo . em-content` in
-`.work/build`, which builds the cross-compiler and compiles the main collections,
+`.work/build-<machine>`, which builds the cross-compiler and compiles the main collections,
 stopping before the link. `package-cross-sdk` then collects the pieces and
 `.work/base-share`.
 
@@ -967,40 +997,46 @@ racket < test/node/perf-bench.rktl | grep BENCH
 node .work/runtime/racket.js < test/node/perf-bench.rktl | grep BENCH
 ```
 
-Measured on December 24, 2026 on a 10-core Apple Silicon Mac with Node v26.15.1,
-at upstream commit `ed460648b8`. "tpb32l" is this project's previous target at
-upstream `c664c55e00`, where forms at the REPL ran in the pb bytecode interpreter.
-Each figure is wall-clock ms from one run, and the script repeats each kernel 5-20
-times, so differences of 10% or so don't mean anything.
+Measured on December 25, 2026 on a 10-core Apple Silicon Mac with Node v26.15.1.
+Both WebAssembly builds are from upstream commit `ed46064`. Each figure is
+wall-clock ms from one run, and the script repeats each kernel 5-20 times, so
+differences of 10% or so don't mean anything.
 
 | kernel | what it stresses | native | twasm32 | tpb32l | twasm32 / native | tpb32l / twasm32 |
 |--------|------------------|-------:|--------:|-------:|-----------------:|-----------------:|
-| `fib33`        | non-tail integer recursion / call overhead | 145 | 695 | 2,972 | 4.8x | 4.3x |
-| `tak.24.16.8`  | deep recursion                              | 78 | 265 | 1,414 | 3.4x | 5.3x |
-| `ack.3.9`      | recursion + branching                       | 114 | 429 | 2,337 | 3.8x | 5.4x |
-| `sum-loop-50M` | counted loop, integer accumulate            | 219 | 4,746 | 8,355 | 22x | 1.8x |
-| `fsum-20M`     | flonum divide/add in a loop                 | 449 | 2,217 | 5,100 | 4.9x | 2.3x |
-| `sieve-10M`    | vector read/write, memory-bound             | 383 | 389 | 3,293 | 1.0x | 8.5x |
-| `list-sort-1M` | cons allocation + `sort`                    | 281 | 1,012 | 5,222 | 3.6x | 5.2x |
-| `string-1M`    | `number->string` + output-string port       | 328 | 1,331 | 2,453 | 4.1x | 1.8x |
+| `fib33`        | non-tail integer recursion / call overhead | 148 | 726 | 3,134 | 4.9x | 4.3x |
+| `tak.24.16.8`  | deep recursion                              | 76 | 267 | 1,493 | 3.5x | 5.6x |
+| `ack.3.9`      | recursion + branching                       | 115 | 439 | 2,358 | 3.8x | 5.4x |
+| `sum-loop-50M` | counted loop, integer accumulate            | 212 | 4,854 | 8,771 | 23x | 1.8x |
+| `fsum-20M`     | flonum divide/add in a loop                 | 450 | 2,312 | 5,182 | 5.1x | 2.2x |
+| `sieve-10M`    | vector read/write, memory-bound             | 391 | 399 | 3,168 | 1.0x | 7.9x |
+| `list-sort-1M` | cons allocation + `sort`                    | 277 | 1,000 | 5,204 | 3.6x | 5.2x |
+| `string-1M`    | `number->string` + output-string port       | 324 | 1,330 | 2,424 | 4.1x | 1.8x |
 
 - **`sum-loop-50M` is slow because fixnums are 30 bits**, not because loops are slow.
   The accumulator reaches 1.25e15, so the kernel measures bignum addition, while a
   64-bit platform uses fixnums throughout. See "Traps to remember".
 
-The switch from `tpb32l` also has costs:
+The speed of `twasm32` has costs in size, loading, and memory (times and memory are
+typical of three runs in Node, with the IDE's packages in `share.data`):
 
-| | tpb32l | twasm32 |
-|---|---:|---:|
-| `racket.wasm` (node, with the `draw` deps) | 93 MB | 170 MB |
-| ... with gzip | 32 MB | 56 MB (browser surface) |
-| the IDE's `share.data` | 88 MB | 166 MB |
-| ... with gzip | 56 MB | 115 MB |
-| `node racket.js -n -e ''` | 0.3 s | 1.0 s |
-| run a program that uses `racket` and `pict` (node) | 1.1 s | 3.2 s |
-| run a small Rhombus program (node) | 1.3 s | 3.7 s |
+| | tpb32l | twasm32 | ratio |
+|---|---:|---:|---:|
+| `racket.wasm` (with the `draw` deps) | 100 MB | 170 MB | 1.7x |
+| ... with gzip | 34 MB | 56 MB | 1.6x |
+| the IDE's `share.data` | 88 MB | 166 MB | 1.9x |
+| ... with gzip | 56 MB | 115 MB | 2.1x |
+| `node racket.js -n -e ''` | 0.34 s | 1.1 s | 3.3x |
+| ... peak memory | 0.7 GB | 1.7 GB | 2.5x |
+| load `racket` and `pict` | 1.0 s | 3.0 s | 3.0x |
+| ... peak memory | 0.8 GB | 2.2 GB | 2.7x |
+| compile and run a small Rhombus program | 1.3 s | 3.6 s | 2.9x |
+| ... peak memory | 0.9 GB | 2.6 GB | 3.0x |
 
-Compiled code is larger because each code object has both a WebAssembly function
+So, `tpb32l` suits a page that needs to load quickly and does little computing, and
+`twasm32` suits long-running computation.
+
+`twasm32` code is larger because each code object has both a WebAssembly function
 body and the pb instructions that it was generated from (see "Compiling Directly
 to WebAssembly" in Chez Scheme's `IMPLEMENTATION.md`). Startup is slower because
 the boot files' WebAssembly code is in the boot files, instead of in `racket.wasm`,

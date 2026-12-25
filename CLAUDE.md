@@ -1,9 +1,10 @@
 # Claude operating notes for racket-wasm
 
 This repo builds **Racket CS for WebAssembly** (Emscripten) from *unmodified
-upstream Racket*, using Chez Scheme's `twasm32` machine type. A Racket
+upstream Racket*, using Chez Scheme's `twasm32` machine type by default, or
+`tpb32l` with `--machine tpb32l`. A Racket
 orchestrator under `build/` clones upstream into `.work/racket`, drives upstream's own
-Emscripten build out-of-tree in `.work/build`, and adds this repo's native deps
+Emscripten build out-of-tree in `.work/build-<machine>`, and adds this repo's native deps
 and glue through that build's hooks (`--enable-emforeign`, `EM_LDFLAGS`). Each app
 gets a node or browser surface in its own `dist/`.
 
@@ -41,7 +42,8 @@ area.
   `sync` replaces its content.
 - **Mind the call signatures.** WebAssembly traps on a call through a function
   pointer of the wrong type; see "Text / Pango" in `build-wasm.md`.
-- **Don't run two builds at once.** They share `.work/deps` and `.work/build`.
+- **Don't run two builds at once.** They share `.work/deps` and
+  `.work/runtime`, even for different machine types.
 
 ## Keep `build-wasm.md` current
 

@@ -2,7 +2,7 @@
 ;; A content-complete runtime cache, keyed by everything that determines the
 ;; runtime binary + package payload: the upstream commit, a hash of what this
 ;; repo adds to it (the linked glue, how it's linked, the wasm-deps recipe
-;; sources, and package patches), the native-dep selection (WASM_DEPS),
+;; sources, and package patches), the machine type, the native-dep selection (WASM_DEPS),
 ;; and the package set (PKGS). Two app configs that differ in any of these get
 ;; separate cache entries and never clobber each other in the one shared clone --
 ;; the Phase 3 "build isolation" win. A config that has already been built is
@@ -69,6 +69,7 @@
 ;;                 `upstream-sha` defaults to the one that a build would use.
 ;;   'delta-hash   sha1 of what this repo adds: the linked glue and link recipe,
 ;;                 wasm-deps recipes, and package patches.
+;;   'machine      the target machine type.
 ;;   'wasm-deps 'pkgs  the make-var strings.
 ;;   'local-pkgs   a list of (basename . content-hash) -- both *which* packages
 ;;                 and *what's in them* feed the key (so editing one rebuilds).
@@ -78,7 +79,8 @@
 (define (build-key-components #:pkgs pkgs #:wasm-deps wasm-deps
                              #:local-pkgs [local-pkgs '()]
                              #:link-js [link-js '()] #:target [target 'browser]
-                             #:upstream-sha [sha (upstream-sha)])
+                             #:upstream-sha [sha (upstream-sha)]
+                             #:machine [machine (target-machine)])
   ;; Host-side glue like shell-worker.js is not included, so that editing it
   ;; doesn't force a relink.
   (define delta
@@ -116,15 +118,15 @@
   (hash 'upstream-sha sha
         'upstream-url upstream-url
         'delta-hash   delta
+        'machine      machine
         'wasm-deps    wasm-deps
         'pkgs         pkgs
         'local-pkgs   locals
         'link-js      link-component
         'target       (normalize-target target)))
 
-;; Hash a components hash into the 16-hex build-key. The join is, byte for byte,
-;; the one this code has always produced: `upstream-sha | delta | wasm-deps |
-;; pkgs | locals [| link-component]`, where `locals` is the sha1 of the sorted
+;; Hash a components hash into the 16-hex build-key. The join is
+;; `upstream-sha | delta | machine | wasm-deps | pkgs | locals [| link-component]`, where `locals` is the sha1 of the sorted
 ;; "basename:content-hash" lines and the link component is appended only when an
 ;; app supplies link JS. Keeping the join in one place means the recorded
 ;; components and the key can never drift. Truncated to 16 hex -- ample locally.
@@ -141,6 +143,7 @@
    (sha1 (open-input-string
           (string-join (append (list (hash-ref c 'upstream-sha)
                                      (hash-ref c 'delta-hash)
+                                     (hash-ref c 'machine)
                                      (hash-ref c 'wasm-deps)
                                      (hash-ref c 'pkgs)
                                      locals)

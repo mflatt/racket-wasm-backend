@@ -8,7 +8,9 @@
   (printf "~a ~a~a\n" (if (equal? got want) "ok" "FAIL") name
           (if (equal? got want) "" (format ": got ~s, expected ~s" got want))))
 
-(check 'machine (system-type 'target-machine) 'twasm32)
+(define machine (system-type 'target-machine))
+(check 'machine (and (memq machine '(twasm32 tpb32l)) #t) #t)
+(printf "machine type: ~a\n" machine)
 (check 'arch (system-type 'arch) 'wasm32)
 (check 'word (system-type 'word) 32)
 

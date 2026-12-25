@@ -1,9 +1,9 @@
 # libffi recipe.
 #
-# Only GLib uses libffi: gobject's generic closure marshaling calls it.
-# Racket doesn't, because foreign calls and callbacks for the twasm32
-# machine type are compiled directly to WebAssembly. No symbols are
-# registered by name; gobject references the entry points that it needs.
+# GLib uses libffi: gobject's generic closure marshaling calls it. Racket
+# uses it only for the tpb32l machine type, because foreign calls and
+# callbacks for twasm32 are compiled directly to WebAssembly. No symbols are
+# registered by name; the users reference the entry points that they need.
 #
 # 3.4.x and earlier do not work with recent Emscripten.
 

@@ -34,10 +34,11 @@ A few of the less-obvious runtime decisions, for orientation:
 - Racket is linked with **`-sPROXY_TO_PTHREAD`**, running it off the worker's own
   main thread so Emscripten's main-thread-proxied calls can complete (this is
   what fixed a GLib/font deadlock).
-- Racket code is compiled to WebAssembly, both ahead of time and for code that is
+- By default, Racket code is compiled to WebAssembly, both ahead of time and for code that is
   compiled at run time (such as at the REPL), through Chez Scheme's **twasm32**
   machine type. That needs a browser or Node version whose WebAssembly engine
-  supports tail calls.
+  supports tail calls. Building with `--machine tpb32l` runs Racket code in a
+  bytecode interpreter, instead, which is slower but makes smaller files.
 
 These and the rest of the design history are written up in
 [`build-wasm.md`](build-wasm.md) — see the note on it below.

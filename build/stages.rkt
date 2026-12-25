@@ -266,25 +266,27 @@
                        #:emcc-flags [emcc-flags ""])
   (define link-js (append extern-pre-js pre-js post-js))
   ;; An app doesn't specify an upstream commit, so a prebuilt package's commit is
-  ;; accepted as is (and there's no need for a clone or for asking upstream).
-  (define sha
-    (or (let ([meta (and runtime-pkg (read-build-metadata (->path runtime-pkg)))])
-          (and meta (hash-ref (hash-ref meta 'components (hash)) 'upstream-sha #f)))
-        (upstream-sha)))
+  ;; accepted as is (and there's no need for a clone or for asking upstream). The
+  ;; same goes for its machine type, unless one was requested.
+  (define (pkg-component k)
+    (define meta (and runtime-pkg (read-build-metadata (->path runtime-pkg))))
+    (and meta (hash-ref (hash-ref meta 'components (hash)) k #f)))
+  (define sha (or (pkg-component 'upstream-sha) (upstream-sha)))
+  (define machine (or (requested-target-machine) (pkg-component 'machine) (target-machine)))
   ;; Package-agnostic binary+base-payload key (PKGS=/LOCAL_PKGS=); the SDK key
   ;; (delta, wasm-deps -- the SDK is link/surface-agnostic too); the app-payload
   ;; key (pkgs+locals, no link-js/surface -- the payload is surface-independent);
   ;; and the full config key the dist records for provenance / `--runtime` match.
-  (define base-components (build-key-components #:upstream-sha sha #:pkgs "" #:wasm-deps wasm-deps
+  (define base-components (build-key-components #:upstream-sha sha #:machine machine #:pkgs "" #:wasm-deps wasm-deps
                                                #:local-pkgs '()
                                                #:link-js link-js #:target target))
   (define base-key (key-from-components base-components))
   (define sdk-key (key-from-components
-                   (build-key-components #:upstream-sha sha #:pkgs "" #:wasm-deps wasm-deps #:local-pkgs '())))
+                   (build-key-components #:upstream-sha sha #:machine machine #:pkgs "" #:wasm-deps wasm-deps #:local-pkgs '())))
   (define pkg-key (key-from-components
-                   (build-key-components #:upstream-sha sha #:pkgs pkgs #:wasm-deps wasm-deps
+                   (build-key-components #:upstream-sha sha #:machine machine #:pkgs pkgs #:wasm-deps wasm-deps
                                          #:local-pkgs local-pkgs)))
-  (define full-components (build-key-components #:upstream-sha sha #:pkgs pkgs #:wasm-deps wasm-deps
+  (define full-components (build-key-components #:upstream-sha sha #:machine machine #:pkgs pkgs #:wasm-deps wasm-deps
                                                #:local-pkgs local-pkgs
                                                #:link-js link-js #:target target))
   (define full-key (key-from-components full-components))

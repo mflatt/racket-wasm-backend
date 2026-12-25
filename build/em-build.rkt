@@ -6,6 +6,8 @@
 ;;
 ;;   --enable-wasm            the target is Emscripten, machine type twasm32: Racket
 ;;                            runs in a pthread, and code is compiled to WebAssembly
+;;   --enable-pb              machine type tpb32l, instead; also needs
+;;     --enable-pthread       CPPFLAGS and LDFLAGS to find libffi
 ;;   --enable-emforeign=<c>   registers the C functions that Racket can call
 ;;                            (runtime-glue/c/em-foreign.c + the native deps)
 ;;   EM_LDFLAGS               everything else to link: native deps, C glue,
@@ -53,10 +55,14 @@
 
 ;; --- native deps --------------------------------------------------------
 
-;; Builds `wasm-deps` (a string; "" = none), returning the directory with
+;; Builds `selected-deps` (a string; "" = none), returning the directory with
 ;; wasm_deps.inc and .wasm-deps-linkflags.txt. The recipes cache their
 ;; builds under `deps-root`, so this is fast when nothing has changed.
-(define (build-deps! wasm-deps)
+(define (build-deps! selected-deps)
+  ;; Racket itself uses libffi for foreign calls in a pb build
+  (define wasm-deps (if (pb-machine? (target-machine))
+                        (string-join (cons "libffi" (remove "libffi" (string-split selected-deps))))
+                        selected-deps))
   (define out
     (build-path deps-root
                 (string-append "out-" (if (string=? wasm-deps "")
@@ -69,6 +75,8 @@
                     "--out" (abs out)
                     "--deps" wasm-deps))
   out)
+
+(define libffi-dir (build-path deps-root "build-libffi-em" "install"))
 
 (define (dep-link-flags deps-out)
   (file->lines (build-path deps-out ".wasm-deps-linkflags.txt")))
@@ -174,29 +182,37 @@
 
 ;; --- configure and make -------------------------------------------------
 
-(define stamp-file (build-path em-build-dir "racket-wasm-configured.rktd"))
+(define (stamp-file) (build-path (em-build-dir) "racket-wasm-configured.rktd"))
 
 (define (ensure-configured! #:scheme scheme #:racket racket)
-  (define args
+  (define base-args
     (list "--enable-wasm"
           (string-append "--enable-racket=" racket)
           (string-append "--enable-scheme=" scheme)
           (string-append "--enable-emforeign=" (abs em-foreign-wrapper))))
+  (define machine-args
+    (if (pb-machine? (target-machine))
+        (list "--enable-pb"
+              "--enable-pthread"
+              (string-append "CPPFLAGS=-I" (abs libffi-dir) "/include")
+              (string-append "LDFLAGS=-L" (abs libffi-dir) "/lib"))
+        '()))
+  (define args (append base-args machine-args))
   (define stamp (cons (upstream-sha) args))
-  (unless (and (file-exists? stamp-file)
-               (equal? (call-with-input-file stamp-file read) stamp))
-    (info-msg "configuring Racket for Emscripten in ~a" em-build-dir)
-    (when (directory-exists? em-build-dir) (delete-directory/files em-build-dir))
-    (make-directory* em-build-dir)
+  (unless (and (file-exists? (stamp-file))
+               (equal? (call-with-input-file (stamp-file) read) stamp))
+    (info-msg "configuring Racket for Emscripten in ~a" (em-build-dir))
+    (when (directory-exists? (em-build-dir)) (delete-directory/files (em-build-dir)))
+    (make-directory* (em-build-dir))
     (run (abs (build-path clone-dir "racket" "src" "cs" "c" "configure"))
-         #:dir em-build-dir #:args args)
-    (run "make" #:dir em-build-dir #:args '("bin/zuo"))
-    (call-with-output-file stamp-file #:exists 'truncate
+         #:dir (em-build-dir) #:args args)
+    (run "make" #:dir (em-build-dir) #:args '("bin/zuo"))
+    (call-with-output-file (stamp-file) #:exists 'truncate
       (lambda (o) (write stamp o)))))
 
 (define (zuo . args)
-  (run (abs (build-path em-build-dir "bin" "zuo"))
-       #:dir em-build-dir #:args (cons "." args)))
+  (run (abs (build-path (em-build-dir) "bin" "zuo"))
+       #:dir (em-build-dir) #:args (cons "." args)))
 
 ;; Everything that comes before compiling glue, shared by the entry points
 (define (prepare! #:wasm-deps wasm-deps #:scheme scheme #:racket racket)
@@ -226,16 +242,16 @@
       (surface-link-flags surface deps-out
                           (if (eq? surface (normalize-target app-target)) app-link-args '())
                           emcc-flags))
-    (info-msg "building the ~a surface (WASM_DEPS=~s)" surface wasm-deps)
+    (info-msg "building the ~a surface for ~a (WASM_DEPS=~s)" surface (target-machine) wasm-deps)
     ;; A change to the content of a file in `flags` is not detected by `zuo`
     (for ([ext (in-list '(".js" ".wasm"))])
-      (delete-if-exists (build-path em-build-dir (string-append "racket" ext))))
+      (delete-if-exists (build-path (em-build-dir) (string-append "racket" ext))))
     (zuo "build" (string-append "EM_LDFLAGS=" (string-join flags " ")))
     (copy-surface! out-name)))
 
 ;; Copy the link result, where "racket.js" refers to "racket.wasm" by name.
 (define (copy-surface! out-name)
-  (define js (file->string (build-path em-build-dir "racket.js")))
+  (define js (file->string (build-path (em-build-dir) "racket.js")))
   (define out-js (build-path runtime-out-dir (string-append out-name ".js")))
   (define out-wasm (build-path runtime-out-dir (string-append out-name ".wasm")))
   (call-with-output-file out-js #:exists 'truncate
@@ -246,7 +262,7 @@
            (string-replace js "racket.wasm" (string-append out-name ".wasm")))
        o)))
   (delete-if-exists out-wasm)
-  (copy-file (build-path em-build-dir "racket.wasm") out-wasm))
+  (copy-file (build-path (em-build-dir) "racket.wasm") out-wasm))
 
 (define (delete-if-exists p) (when (file-exists? p) (delete-file p)))
 

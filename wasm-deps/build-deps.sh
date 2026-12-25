@@ -20,9 +20,10 @@
 #   build-deps.sh --root <build-root> --out <artifact-dir> [--deps "<list>"]
 #
 # --deps is a space-separated list of recipe names, plus the group alias
-# `draw` which expands to the full cairo/pango stack. Racket itself needs no
-# deps, so an empty/absent --deps builds nothing and just writes empty
-# artifacts. libffi is only for glib.
+# `draw` which expands to the full cairo/pango stack. An
+# empty/absent --deps builds nothing and just writes empty artifacts. Racket
+# itself needs libffi for the tpb32l machine type (build/em-build.rkt adds
+# it) and nothing for twasm32, where libffi is only for glib.
 #
 # Recipes build into <root>/build-<name>-em/install. The root is outside the
 # Racket clone, so the libraries survive a `sync` to a different commit.

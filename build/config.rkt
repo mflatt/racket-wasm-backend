@@ -52,7 +52,9 @@
 (define glue-work-dir (build-path work-dir "glue"))
 ;; Where upstream's Emscripten build is configured and run. It also holds the
 ;; cross-compiler's files, and em/ has collections compiled for the target.
-(define em-build-dir  (build-path work-dir "build"))
+;; Each machine type has its own, so switching doesn't start over.
+(define (em-build-dir [machine (target-machine)])
+  (build-path work-dir (string-append "build-" machine)))
 ;; A native Chez Scheme built from the clone, if one was needed.
 (define host-chez-dir (build-path work-dir "host-chez"))
 ;; The runtime files for both surfaces (`runtime-output-names`).
@@ -132,8 +134,23 @@ EOF
 (define default-host-scheme #f)   ; native *threaded* Chez (cross-compiler host)
 (define default-host-racket #f)   ; same-version host Racket (raco cross-server)
 
-;; The target Chez machine type for the WASM build.
-(define target-machine "twasm32")
+;; The target Chez machine type for the WASM build (`--machine`):
+;;   twasm32  Scheme code is compiled to WebAssembly: faster, but larger
+;;   tpb32l   Scheme code is compiled to bytecode, except for the core functions
+;;            in boot files, which are WebAssembly: smaller, but slower
+;; See build-wasm.md "Choosing a machine type".
+(define target-machines '("twasm32" "tpb32l"))
+(define default-target-machine "twasm32")
+;; The machine type that was asked for, or #f for the default. The distinction
+;; matters with `--runtime`, where a package's machine type is the default.
+(define requested-target-machine
+  (make-parameter #f (lambda (m)
+                       (unless (or (not m) (member m target-machines))
+                         (error 'build "machine type must be one of ~a, got: ~a"
+                                (string-join target-machines ", ") m))
+                       m)))
+(define (target-machine) (or (requested-target-machine) default-target-machine))
+(define (pb-machine? machine) (regexp-match? #rx"^t?pb" machine))
 
 ;; The runtime proper: what the emcc links + `pack-packages` produce, split by
 ;; surface. A build always produces (and the cache always stores) both surfaces;
@@ -194,10 +211,16 @@ EOF
 ;; The three retarget files (host-arch + Racket-version locked, target-machine
 ;; tagged): the cross-compile server + the compile/library xpatches. They're in
 ;; `em-build-dir`.
-(define cross-sdk-retarget-names
+(define (cross-sdk-retarget-names)
   (list "cross-serve.so"
-        (format "compile-xpatch.~a" target-machine)
-        (format "library-xpatch.~a" target-machine)))
+        (format "compile-xpatch.~a" (target-machine))
+        (format "library-xpatch.~a" (target-machine))))
+
+;; The machine type of an SDK, given its "cross-compiler" directory
+(define (cross-compiler-target-machine cc-dir)
+  (or (for/or ([m (in-list target-machines)])
+        (and (file-exists? (build-path cc-dir (format "compile-xpatch.~a" m))) m))
+      (error 'cross-install "no cross-compiler for a known machine type in ~a" cc-dir)))
 
 ;; The SDK's on-disk layout, as a list of (dest-relative-path . source-path):
 ;; a directory is copied as a tree. Later entries merge into earlier ones.
@@ -206,8 +229,8 @@ EOF
 (define (cross-sdk-layout)
   (define collects (build-path clone-dir "racket" "collects"))
   (append
-   (for/list ([n (in-list cross-sdk-retarget-names)])
-     (cons (build-path "cross-compiler" n) (build-path em-build-dir n)))
+   (for/list ([n (in-list (cross-sdk-retarget-names))])
+     (cons (build-path "cross-compiler" n) (build-path (em-build-dir) n)))
    (list
     ;; Sources plus `twasm32` bytecode in place. The build keeps the latter in a
     ;; separate tree that mirrors absolute paths, with just "compiled"
@@ -215,7 +238,7 @@ EOF
     (cons (build-path "cross-root" "collects") collects)
     (cons (build-path "cross-root" "collects")
           (reroot-path (simplify-path (path->complete-path collects))
-                       (build-path em-build-dir "em" "compiled")))
+                       (build-path (em-build-dir) "em" "compiled")))
     ;; `base` and `racket-lib`, registered as installed (else `raco pkg install`
     ;; would try to fetch them).
     (cons (build-path "cross-root" "share" "pkgs") (build-path base-share-dir "pkgs"))
@@ -227,4 +250,4 @@ EOF
     ;; cross-compile silently emits HOST bytecode -- see build/consume.rkt and
     ;; build-wasm.md "Consuming the cross-compiler SDK".
     (cons (build-path "cross-root" "lib" "system.rktd")
-          (build-path em-build-dir "em" "lib" "system.rktd")))))
+          (build-path (em-build-dir) "em" "lib" "system.rktd")))))

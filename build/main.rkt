@@ -27,11 +27,12 @@
 ;;                             refresh the IDE's dist/ -- no emcc relink
 ;;   serve <dir> [port]        COOP/COEP server over <dir> (e.g. an app's dist/)
 ;;   clean                     remove the cloned tree and Racket's build
-;;                             (.work/{racket,build}), but not deps or caches
+;;                             (.work/{racket,build-<machine>}), but not deps or caches
 ;;
 ;; build options:
 ;;   --pkgs "<p1 p2 ...>"   packages to install (default from config.rkt)
 ;;   --wasm-deps "<d ...>"  native dep selection ("draw" alias) (default from config)
+;;   --machine <type>       twasm32 (default: faster) or tpb32l (smaller)
 ;;   --scheme <path>        native host Chez that matches --racket (else find/build)
 ;;   --racket <path>        host Racket, same version as the clone (else in PATH)
 ;;
@@ -69,6 +70,7 @@
          [("--scheme") (val 'scheme)]
          [("--racket") (val 'racket)]
          [("--dest") (val 'dest)]
+         [("--machine") (val 'machine)]
          ;; A prebuilt binary package dir to assemble against (no clone/make).
          [("--runtime") (val 'runtime)]
          ;; Boolean flag: bypass the runtime cache and force a real build; with
@@ -89,13 +91,14 @@
     (error 'app "usage: app <dir> [--dest <dir>] [--scheme <path>] [--racket <path>]"))
   (define dir (car args))
   (define opts (parse-build-opts (cdr args)))
-  (run-app-manifest dir
-                    #:dest (hash-ref opts 'dest #f)
-                    #:scheme (hash-ref opts 'scheme #f)
-                    #:racket (hash-ref opts 'racket #f)
-                    #:runtime-pkg (hash-ref opts 'runtime #f)
-                    #:force? (hash-ref opts 'force? #f)
-                    #:emcc-flags (hash-ref opts 'emcc-flags "")))
+  (parameterize ([requested-target-machine (hash-ref opts 'machine #f)])
+    (run-app-manifest dir
+                      #:dest (hash-ref opts 'dest #f)
+                      #:scheme (hash-ref opts 'scheme #f)
+                      #:racket (hash-ref opts 'racket #f)
+                      #:runtime-pkg (hash-ref opts 'runtime #f)
+                      #:force? (hash-ref opts 'force? #f)
+                      #:emcc-flags (hash-ref opts 'emcc-flags ""))))
 
 ;; Emit a distributable binary package: `package [<app-dir>] [--dest <dir>]
 ;; [opts]`. Default app = the IDE; default dest = <app-dir>/package. Produces the
@@ -106,11 +109,12 @@
         (values ide-app-dir args)
         (values (car args) (cdr args))))
   (define opts (parse-build-opts rest))
-  (package-app-manifest dir
-                        #:dest (hash-ref opts 'dest #f)
-                        #:scheme (hash-ref opts 'scheme #f)
-                        #:racket (hash-ref opts 'racket #f)
-                        #:force? (hash-ref opts 'force? #f)))
+  (parameterize ([requested-target-machine (hash-ref opts 'machine #f)])
+    (package-app-manifest dir
+                          #:dest (hash-ref opts 'dest #f)
+                          #:scheme (hash-ref opts 'scheme #f)
+                          #:racket (hash-ref opts 'racket #f)
+                          #:force? (hash-ref opts 'force? #f))))
 
 ;; Emit a standalone cross-compiler SDK: `cross-sdk [<app-dir>] [--dest <dir>]
 ;; [opts]`. Default app = the IDE; default dest = <app-dir>/cross-sdk. Builds the
@@ -122,10 +126,11 @@
         (values ide-app-dir args)
         (values (car args) (cdr args))))
   (define opts (parse-build-opts rest))
-  (cross-sdk-app-manifest dir
-                          #:dest (hash-ref opts 'dest #f)
-                          #:scheme (hash-ref opts 'scheme #f)
-                          #:racket (hash-ref opts 'racket #f)))
+  (parameterize ([requested-target-machine (hash-ref opts 'machine #f)])
+    (cross-sdk-app-manifest dir
+                            #:dest (hash-ref opts 'dest #f)
+                            #:scheme (hash-ref opts 'scheme #f)
+                            #:racket (hash-ref opts 'racket #f))))
 
 ;; Fetch + cross-compile new package(s) for twasm32 with a cross-SDK and fold them
 ;; into a runtime's share.data: `cross-install --sdk <dir> --share-data <path>
@@ -189,7 +194,7 @@
   (run "racket" #:dir path #:args (list (path->string serve.rkt) port)))
 
 (define (cmd-clean args)
-  (for ([dir (in-list (list clone-dir em-build-dir))]
+  (for ([dir (in-list (cons clone-dir (map em-build-dir target-machines)))]
         #:when (directory-exists? dir))
     (info-msg "removing ~a" dir)
     (delete-directory/files dir))
