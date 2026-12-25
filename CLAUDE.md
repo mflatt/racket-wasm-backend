@@ -1,8 +1,8 @@
 # Claude operating notes for racket-wasm
 
 This repo builds **Racket CS for WebAssembly** (Emscripten) from *unmodified
-upstream Racket*. A Racket orchestrator under `build/` clones upstream at the
-commit pinned in `upstream.lock` into `.work/racket`, drives upstream's own
+upstream Racket*, using Chez Scheme's `twasm32` machine type. A Racket
+orchestrator under `build/` clones upstream into `.work/racket`, drives upstream's own
 Emscripten build out-of-tree in `.work/build`, and adds this repo's native deps
 and glue through that build's hooks (`--enable-emforeign`, `EM_LDFLAGS`). Each app
 gets a node or browser surface in its own `dist/`.
@@ -15,7 +15,7 @@ area.
 ## Repo structure
 
 - `build/` — the orchestrator (Racket). `main.rkt` is the CLI; `config.rkt`
-  holds the pin, paths, and defaults; `upstream.rkt` (`sync`), `toolchain.rkt`
+  holds paths and defaults; `upstream.rkt` (`sync`, and which commit is used), `toolchain.rkt`
   (host Racket and Chez Scheme), `em-build.rkt` (deps, configure, and link),
   `stages.rkt`, `cache.rkt`, `consume.rkt`, `pack.rkt`, `util.rkt` implement the
   rest.
@@ -28,17 +28,17 @@ area.
 - `package-patches/` — patches to catalog *packages* (draw-lib, gui-lib).
 - `test/node/` — WASM test/bench scripts (run-tests.sh, perf-bench.rktl);
   they run `.work/runtime/racket.js` (`RACKET_WASM_JS` overrides).
-- `upstream.lock` — pinned upstream URL + SHA. `upstream.local` (gitignored) or
-  `RACKET_WASM_UPSTREAM` overrides where to fetch from.
+- `upstream.local` (gitignored) or `RACKET_WASM_UPSTREAM` overrides where to fetch
+  upstream from, such as a local checkout.
 - `.work/` (gitignored) — the disposable clone + build artifacts.
 - `<app>/dist/` (gitignored) — collected build outputs.
 
 ## Conventions
 
 - **No patches to Racket or Chez Scheme.** If something needs a change there, it
-  belongs upstream; bump the pin after it lands.
+  belongs upstream; `sync` after it lands.
 - **The clone is disposable and stays clean.** Never commit into `.work/racket`;
-  `sync` hard-resets it to the pin.
+  `sync` replaces its content.
 - **Mind the call signatures.** WebAssembly traps on a call through a function
   pointer of the wrong type; see "Text / Pango" in `build-wasm.md`.
 - **Don't run two builds at once.** They share `.work/deps` and `.work/build`.
@@ -54,12 +54,14 @@ project's durable memory.
 
 - `emcc` and `emconfigure` in `PATH` (`source <emsdk>/emsdk_env.sh`), plus
   `meson`, `ninja`, `cmake`, and `pkg-config` for the `draw` deps.
-- A host **Racket** with the same version as the pin (`--racket`). A matching host
+- A host **Racket** with the same version as the clone (`--racket`). A matching host
   Chez Scheme (`--scheme`) is found or built automatically.
 
-## Bumping the pin
+## Moving to a newer upstream
 
-Edit `upstream.lock`'s `sha` and build. Compare `em-link-flags` in the clone's
+There is no pinned commit. A build uses the commit that the clone is at, and
+`racket build/main.rkt sync` moves the clone to the latest one (or `sync <ref>` to
+a specific one). After a sync, compare `em-link-flags` in the clone's
 `racket/src/cs/c/build.zuo` with the lists in `build/em-build.rkt`, since our
 settings replace upstream's. Then run `test/node/run-tests.sh`,
 `test/node/run-draw-stack.sh`, and the `test/browser` suite.

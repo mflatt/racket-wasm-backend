@@ -3,7 +3,7 @@
 ;;
 ;; The distributed runtime bundles this project (MIT/Apache 2.0 dual-license), upstream Racket + Chez
 ;; (Apache/MIT/LGPL/GPL/libscheme), and a set of native C deps from wasm-deps/
-;; (always libffi; the cairo/pango `draw` stack and others when selected). This
+;; (the cairo/pango `draw` stack and others, when selected). This
 ;; module assembles all of their license texts so dist/ and the SDK ship a
 ;; license-compliant bundle.
 ;;
@@ -14,7 +14,7 @@
 ;; warm clone. dist/ and packages then copy the cached tree, never regenerate it.
 ;;
 ;; Deps are discovered by scanning <clone>/racket/src for `build-<name>-em` dirs:
-;; that is exactly the set of wasm-deps recipes that ran (libffi always, plus the
+;; that is exactly the set of wasm-deps recipes that ran (the
 ;; selected ones), so this needs no knowledge of the WASM_DEPS string or the bash
 ;; `draw` alias expansion. rktio is in-tree (no build-*-em dir) and covered by
 ;; Racket's own license, so it is correctly excluded.

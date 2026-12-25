@@ -3,9 +3,10 @@ name: ci
 # Build the Racket WASM IDE and run its tests on every push to main (and on
 # PRs). The build is heavy (emsdk + a host Racket and Chez Scheme), but
 # the orchestrator's content-addressed .work/ cache makes any push that does NOT
-# change its inputs (runtime-glue/wasm-deps/pin/pkgs) a clone-free, emsdk-free
+# change its inputs (runtime-glue/wasm-deps/upstream/pkgs) a clone-free, emsdk-free
 # assemble in seconds. We persist that cache (see the `actions/cache` step) so
-# only the first run and delta/pin/pkg changes pay the ~30-45 min cold build.
+# only the first run and glue/deps/pkg changes pay the ~30-45 min cold build. There
+# is no pinned upstream commit, so new upstream commits also cause a cold build.
 #
 # Deploy: on a green push to main, the `deploy` job publishes the `ide-dist`
 # artifact to Netlify (gated behind build + browser-tests). Needs
@@ -37,10 +38,8 @@ jobs:
       # Host Racket runs the orchestrator (build/main.rkt) and serve.rkt. A WARM
       # (cache-hit) assemble -- the common case -- is happy with `stable`. A COLD
       # full build additionally needs a host Racket whose VERSION matches the
-      # pinned upstream commit (upstream.lock) so the cross-server xpatch loads;
-      # if a pin bump makes the cold build fail resolving that xpatch, pin
-      # `version:` here to a matching snapshot (or supply --racket). See
-      # build-wasm.md "CI".
+      # upstream commit so the cross-server xpatch loads; that one is built below.
+      # See build-wasm.md "Continuous integration".
       - uses: Bogdanp/setup-racket@v1.15
         with:
           version: 'stable'
@@ -58,9 +57,20 @@ jobs:
         with:
           version: '7.0.5'
 
+      # Use the latest upstream commit. Setting RACKET_WASM_REF makes every step of
+      # this run agree on the commit, even if upstream changes in the meantime.
+      - name: Resolve upstream commit
+        id: upstream
+        run: |
+          set -euo pipefail
+          sha="$(git ls-remote https://github.com/racket/racket.git HEAD | cut -f1)"
+          [ -n "$sha" ]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "RACKET_WASM_REF=$sha" >> "$GITHUB_ENV"
+
       # Persist the three content-addressed runtime cache layers -- NOT the clone
       # (.work/racket is huge, mutated, and re-synced on demand). The key mirrors
-      # the orchestrator's build-key inputs, so any glue/deps/pin/pkg change
+      # the orchestrator's build-key inputs, so any glue/deps/upstream/pkg change
       # busts it -> full rebuild; otherwise a hit -> fast
       # assemble. No restore-keys: content-addressed, so a partial restore is
       # useless.
@@ -72,30 +82,26 @@ jobs:
             .work/runtime-cache
             .work/sdk-cache
             .work/app-payload-cache
-          key: racket-wasm-cache-${{ runner.os }}-${{ hashFiles('upstream.lock', 'build/em-build.rkt', 'wasm-deps/**', 'runtime-glue/c/**', 'runtime-glue/fonts/**', 'runtime-glue/node-load-share.js', 'package-patches/**', 'apps/ide/app.rkt', 'packages/web-repl/**') }}
+          key: racket-wasm-cache-${{ runner.os }}-${{ steps.upstream.outputs.sha }}-${{ hashFiles('build/em-build.rkt', 'wasm-deps/**', 'runtime-glue/c/**', 'runtime-glue/fonts/**', 'runtime-glue/node-load-share.js', 'package-patches/**', 'apps/ide/app.rkt', 'packages/web-repl/**') }}
 
       # --- host toolchain (only matters on a COLD orchestrator build) ----------
-      # A cold build needs a host Racket whose version matches the pin (--racket,
+      # A cold build needs a host Racket whose version matches upstream (--racket,
       # to load the cross-compiler), and a host Chez Scheme that matches the one
       # inside that Racket (--scheme). Neither exists on a stock runner. The
       # orchestrator can build the Chez Scheme but not the Racket, so build BOTH
-      # from racket/racket at the pin, starting from the pb boot files that
-      # `make fetch-pb` provides, and cache them together. Cached on the pin SHA
-      # (rarely changes); a warm orchestrator cache
+      # from racket/racket at the same commit, starting from the pb boot files that
+      # `make fetch-pb` provides, and cache them together. Cached on the
+      # commit SHA; a warm orchestrator cache
       # makes all of this moot (the assemble is toolchain-free).
-      - name: Resolve upstream pin
-        id: pin
-        run: echo "sha=$(grep -oE '[0-9a-f]{40}' upstream.lock | head -1)" >> "$GITHUB_OUTPUT"
-
       # restore-only here; we SAVE explicitly after a successful Locate so a
       # failed/partial build never poisons the cache (the v2 key abandons any
       # poisoned entry from earlier attempts).
-      - name: Restore host toolchain (Chez + Racket at the pin)
+      - name: Restore host toolchain (Chez + Racket)
         id: hosttc
         uses: actions/cache/restore@v5
         with:
           path: host-toolchain
-          key: host-toolchain-v4-${{ runner.os }}-${{ steps.pin.outputs.sha }}
+          key: host-toolchain-v4-${{ runner.os }}-${{ steps.upstream.outputs.sha }}
 
       # Build only when we'll actually cold-build (orchestrator cache missed) AND
       # we don't already have the toolchain cached.
@@ -106,10 +112,10 @@ jobs:
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/racket/racket.git host-toolchain
-          git -C host-toolchain checkout --detach "${{ steps.pin.outputs.sha }}"
+          git -C host-toolchain checkout --detach "${{ steps.upstream.outputs.sha }}"
           chez="$GITHUB_WORKSPACE/host-toolchain/racket/src/ChezScheme"
 
-          # Gets the pb boot files that go with the pinned ChezScheme sources.
+          # Gets the pb boot files that go with the ChezScheme sources.
           make -C host-toolchain fetch-pb
 
           # Host racket (--racket): in-tree CS build, bootstrapped from boot/pb.
@@ -158,7 +164,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: host-toolchain
-          key: host-toolchain-v4-${{ runner.os }}-${{ steps.pin.outputs.sha }}
+          key: host-toolchain-v4-${{ runner.os }}-${{ steps.upstream.outputs.sha }}
 
       # Host tools the orchestrator's native wasm-deps build shells out to
       # (glib/pango/cairo/... cross-built via emconfigure): meson drives ninja;
@@ -186,6 +192,10 @@ jobs:
       # prior green run).
       - name: FFI draw-stack test
         run: bash test/node/run-draw-stack.sh
+
+      # Run-time compilation, callbacks, and places; also skips on a warm build.
+      - name: WebAssembly back-end test
+        run: bash test/node/run-wasm-backend.sh
 
       - name: Sanity-check apps/ide/dist/
         run: |

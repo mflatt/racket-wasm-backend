@@ -1,12 +1,10 @@
 # libffi recipe.
 #
-# Chez's --enable-libffi build links against libffi for the pb foreign
-# call path. We don't register any symbols by name: Chez itself
-# references the libffi entry points it needs, so wasm-ld keeps them.
-# This recipe is the proof case for the deps/ pattern.
+# Only GLib uses libffi: gobject's generic closure marshaling calls it.
+# Racket doesn't, because foreign calls and callbacks for the twasm32
+# machine type are compiled directly to WebAssembly. No symbols are
+# registered by name; gobject references the entry points that it needs.
 #
-# Racket's Emscripten support ("racket/src/README.txt") recommends 3.8.3;
-# its "em-table.js" replaces functions that libffi's JavaScript code uses.
 # 3.4.x and earlier do not work with recent Emscripten.
 
 DEP_NAME=libffi

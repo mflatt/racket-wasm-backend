@@ -1,13 +1,13 @@
 #lang racket/base
 ;; Drives Racket's own Emscripten build (see "Cross-compiling for WebAssembly
 ;; via Emscripten" in <clone>/racket/src/README.txt) from the *unmodified*
-;; pinned sources. Everything that this project adds goes in through hooks that
+;; upstream sources. Everything that this project adds goes in through hooks that
 ;; `configure` and `make` provide:
 ;;
-;;   --enable-pthread         Racket runs in a pthread (machine type tpb32l)
+;;   --enable-wasm            the target is Emscripten, machine type twasm32: Racket
+;;                            runs in a pthread, and code is compiled to WebAssembly
 ;;   --enable-emforeign=<c>   registers the C functions that Racket can call
 ;;                            (runtime-glue/c/em-foreign.c + the native deps)
-;;   CPPFLAGS / LDFLAGS       where to find libffi
 ;;   EM_LDFLAGS               everything else to link: native deps, C glue,
 ;;                            link JS, embedded files, and `emcc` settings
 ;;
@@ -24,6 +24,7 @@
          racket/string
          file/sha1
          "config.rkt"
+         "upstream.rkt"
          "util.rkt")
 
 (provide require-emsdk!
@@ -52,8 +53,8 @@
 
 ;; --- native deps --------------------------------------------------------
 
-;; Builds libffi plus `wasm-deps` (a string; "" = none), returning the directory
-;; with wasm_deps.inc and .wasm-deps-linkflags.txt. The recipes cache their
+;; Builds `wasm-deps` (a string; "" = none), returning the directory with
+;; wasm_deps.inc and .wasm-deps-linkflags.txt. The recipes cache their
 ;; builds under `deps-root`, so this is fast when nothing has changed.
 (define (build-deps! wasm-deps)
   (define out
@@ -68,8 +69,6 @@
                     "--out" (abs out)
                     "--deps" wasm-deps))
   out)
-
-(define libffi-dir (build-path deps-root "build-libffi-em" "install"))
 
 (define (dep-link-flags deps-out)
   (file->lines (build-path deps-out ".wasm-deps-linkflags.txt")))
@@ -179,14 +178,11 @@
 
 (define (ensure-configured! #:scheme scheme #:racket racket)
   (define args
-    (list "--host=wasm32-unknown-emscripten"
-          "--enable-pthread"
+    (list "--enable-wasm"
           (string-append "--enable-racket=" racket)
           (string-append "--enable-scheme=" scheme)
-          (string-append "--enable-emforeign=" (abs em-foreign-wrapper))
-          (string-append "CPPFLAGS=-I" (abs libffi-dir) "/include")
-          (string-append "LDFLAGS=-L" (abs libffi-dir) "/lib")))
-  (define stamp (cons upstream-sha args))
+          (string-append "--enable-emforeign=" (abs em-foreign-wrapper))))
+  (define stamp (cons (upstream-sha) args))
   (unless (and (file-exists? stamp-file)
                (equal? (call-with-input-file stamp-file read) stamp))
     (info-msg "configuring Racket for Emscripten in ~a" em-build-dir)
@@ -270,7 +266,7 @@
 ;; payload couldn't replace "links.rktd".
 (define (ensure-base-packages! racket)
   (define stamp (build-path base-share-dir ".upstream-sha"))
-  (unless (and (file-exists? stamp) (equal? (file->string stamp) upstream-sha))
+  (unless (and (file-exists? stamp) (equal? (file->string stamp) (upstream-sha)))
     (when (directory-exists? base-share-dir) (delete-directory/files base-share-dir))
     (make-directory* base-share-dir)
     (define etc (build-path base-share-dir 'up "base-etc"))
@@ -291,4 +287,4 @@
                  (for/list ([name (in-list '("base" "racket-lib"))])
                    (path->string (path->complete-path (build-path clone-dir "pkgs" name))))))
     (call-with-output-file stamp #:exists 'truncate
-      (lambda (o) (write-string upstream-sha o)))))
+      (lambda (o) (write-string (upstream-sha) o)))))

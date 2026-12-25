@@ -1,0 +1,62 @@
+a/
+b/
+diff -ru a/draw-lib/racket/draw/unsafe/jpeg.rkt b/draw-lib/racket/draw/unsafe/jpeg.rkt
+--- a/draw-lib/racket/draw/unsafe/jpeg.rkt
++++ b/draw-lib/racket/draw/unsafe/jpeg.rkt
+@@ -746,17 +746,19 @@
+ 
+ (define-jpeg/private jpeg_CreateDecompress (_fun _j_decompress_ptr _int _int -> _void))
+ (define-jpeg/private jpeg_resync_to_restart _fpointer) ; (_fun _j_decompress_ptr _int -> _jbool))
+-(define-jpeg jpeg_read_header (_fun #:callback-exns? callback-atomic? _j_decompress_ptr _jbool -> _void))
+-(define-jpeg jpeg_start_decompress (_fun #:callback-exns? callback-atomic? _j_decompress_ptr -> _void))
+-(define-jpeg jpeg_read_scanlines (_fun #:callback-exns? callback-atomic? _j_decompress_ptr _pointer _int -> _void))
++;; Result types must match the C declarations exactly, since WebAssembly checks
++;; a function's type when it is called through a pointer.
++(define-jpeg jpeg_read_header (_fun #:callback-exns? callback-atomic? _j_decompress_ptr _jbool -> _int))
++(define-jpeg jpeg_start_decompress (_fun #:callback-exns? callback-atomic? _j_decompress_ptr -> _jbool))
++(define-jpeg jpeg_read_scanlines (_fun #:callback-exns? callback-atomic? _j_decompress_ptr _pointer _int -> _int))
+ (define-jpeg jpeg_finish_decompress (_fun #:callback-exns? callback-atomic? _j_decompress_ptr -> _int))
+ 
+ (define-jpeg/private jpeg_CreateCompress (_fun _j_compress_ptr _int _int -> _void))
+-(define-jpeg jpeg_set_defaults (_fun _j_compress_ptr -> _int))
+-(define-jpeg jpeg_set_quality (_fun _j_compress_ptr _int _jbool -> _int))
++(define-jpeg jpeg_set_defaults (_fun _j_compress_ptr -> _void))
++(define-jpeg jpeg_set_quality (_fun _j_compress_ptr _int _jbool -> _void))
+ (define-jpeg jpeg_start_compress (_fun #:callback-exns? callback-atomic? _j_compress_ptr _jbool -> _void))
+-(define-jpeg jpeg_write_scanlines (_fun #:callback-exns? callback-atomic? _j_compress_ptr _pointer _int -> _void))
+-(define-jpeg/private jpeg_finish_compress* (_fun #:callback-exns? callback-atomic? _j_compress_ptr -> _int)
++(define-jpeg jpeg_write_scanlines (_fun #:callback-exns? callback-atomic? _j_compress_ptr _pointer _int -> _int))
++(define-jpeg/private jpeg_finish_compress* (_fun #:callback-exns? callback-atomic? _j_compress_ptr -> _void)
+   #:c-id jpeg_finish_compress)
+ 
+ (define (jpeg_finish_compress m)
+diff -ru a/draw-lib/racket/draw/unsafe/png.rkt b/draw-lib/racket/draw/unsafe/png.rkt
+--- a/draw-lib/racket/draw/unsafe/png.rkt
++++ b/draw-lib/racket/draw/unsafe/png.rkt
+@@ -107,6 +107,8 @@
+                      (_ptr i _png_infop)
+                      -> _void)))
+ 
++;; Result types must match the C declarations exactly, since WebAssembly checks
++;; a function's type when it is called through a pointer.
+ (define-png png_create_info_struct (_fun _png_structp -> _png_infop))
+ (define-png png_read_info (_fun #:callback-exns? callback-atomic? _png_structp _png_infop -> _void))
+ (define-png png_read_end (_fun #:callback-exns? callback-atomic? _png_structp _png_infop -> _void))
+@@ -123,7 +125,7 @@
+                                (interlace-type : (_ptr o _int))
+                                (compression-type : (_ptr o _int))
+                                (filter-type : (_ptr o _int))
+-                               -> _void
++                               -> _uint32
+                                -> (values w h depth
+                                           color-type
+                                           interlace-type
+@@ -179,7 +181,7 @@
+ 
+ (define-png png_get_valid (_fun _png_structp _png_infop _uint32 -> _uint32))
+ (define-png png_get_bKGD (_fun _png_structp _png_infop (p : (_ptr o _png_color_16-pointer/null)) -> (r : _bool) -> (and r p)))
+-(define-png png_set_background (_fun _png_structp _png_color_16-pointer _int _int _double* -> _bool))
++(define-png png_set_background (_fun _png_structp _png_color_16-pointer _int _int _double* -> _void))
+ (define-png png_get_gAMA (_fun _png_structp _png_infop (g : (_ptr o _double))
+                                -> (ok? : _bool)
+                                -> (and ok? g)))

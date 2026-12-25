@@ -151,7 +151,7 @@
 ;;
 ;; The runtime is split into a package-AGNOSTIC binary layer (the emcc link
 ;; products, built with PKGS=) and a package PAYLOAD layer (share.data*, the
-;; tpb32l package bytecode packed emsdk-free from a cross-SDK cross-root). Each
+;; twasm32 package bytecode packed emsdk-free from a cross-SDK cross-root). Each
 ;; caches under its own key, so changing the app's packages re-runs only the
 ;; emsdk-free payload layer -- no emcc relink. See build-wasm.md.
 
@@ -192,7 +192,7 @@
      rv]))
 
 ;; Build (or cache-hit) the pure cross-compiler SDK for (delta, wasm-deps): the
-;; `cross-sdk` artifact (retarget files + tpb32l cross-root), built via
+;; `cross-sdk` artifact (retarget files + twasm32 cross-root), built via
 ;; `build-cross-sdk` and cached under sdk-key. The app's packages
 ;; are NOT in it -- they are cross-installed against it. Returns the SDK dir.
 (define (ensure-sdk! sdk-key #:wasm-deps wasm-deps
@@ -210,7 +210,7 @@
 ;; Build (or cache-hit) the app PAYLOAD (the base `share.data` extended with the
 ;; app's packages) for (pkgs, wasm-deps, local-pkgs), into the app-payload cache.
 ;; The app's packages flow ONLY here, through the clone-free consume: fetch +
-;; cross-compile them against the pure SDK and fold their tpb32l `.zo` into the
+;; cross-compile them against the pure SDK and fold their twasm32 `.zo` into the
 ;; base share.data -- emsdk-FREE, no clone-bound install. `base-key` locates the
 ;; base share.data the consume extends.
 (define (ensure-app-payload! pkg-key sdk-key base-key
@@ -230,7 +230,7 @@
                     #:racket racket-opt
                     #:work (consume-work-dir-for sdk-key)
                     ;; The persistent built-package catalog is SDK-keyed (its
-                    ;; tpb32l .zo match the delta+wasm-deps); the consume stages
+                    ;; twasm32 .zo match the delta+wasm-deps); the consume stages
                     ;; the app's packages into it then installs the app's closure
                     ;; back out. See build/consume.rkt `refresh-pkg-catalog!`.
                     #:catalog-dir (pkg-catalog-dir-for sdk-key))]))
@@ -265,20 +265,26 @@
                        #:force? [force? #f]
                        #:emcc-flags [emcc-flags ""])
   (define link-js (append extern-pre-js pre-js post-js))
+  ;; An app doesn't specify an upstream commit, so a prebuilt package's commit is
+  ;; accepted as is (and there's no need for a clone or for asking upstream).
+  (define sha
+    (or (let ([meta (and runtime-pkg (read-build-metadata (->path runtime-pkg)))])
+          (and meta (hash-ref (hash-ref meta 'components (hash)) 'upstream-sha #f)))
+        (upstream-sha)))
   ;; Package-agnostic binary+base-payload key (PKGS=/LOCAL_PKGS=); the SDK key
   ;; (delta, wasm-deps -- the SDK is link/surface-agnostic too); the app-payload
   ;; key (pkgs+locals, no link-js/surface -- the payload is surface-independent);
   ;; and the full config key the dist records for provenance / `--runtime` match.
-  (define base-components (build-key-components #:pkgs "" #:wasm-deps wasm-deps
+  (define base-components (build-key-components #:upstream-sha sha #:pkgs "" #:wasm-deps wasm-deps
                                                #:local-pkgs '()
                                                #:link-js link-js #:target target))
   (define base-key (key-from-components base-components))
   (define sdk-key (key-from-components
-                   (build-key-components #:pkgs "" #:wasm-deps wasm-deps #:local-pkgs '())))
+                   (build-key-components #:upstream-sha sha #:pkgs "" #:wasm-deps wasm-deps #:local-pkgs '())))
   (define pkg-key (key-from-components
-                   (build-key-components #:pkgs pkgs #:wasm-deps wasm-deps
+                   (build-key-components #:upstream-sha sha #:pkgs pkgs #:wasm-deps wasm-deps
                                          #:local-pkgs local-pkgs)))
-  (define full-components (build-key-components #:pkgs pkgs #:wasm-deps wasm-deps
+  (define full-components (build-key-components #:upstream-sha sha #:pkgs pkgs #:wasm-deps wasm-deps
                                                #:local-pkgs local-pkgs
                                                #:link-js link-js #:target target))
   (define full-key (key-from-components full-components))
@@ -380,9 +386,9 @@
 ;; --- cross-compiler SDK -------------------------------------------------
 ;;
 ;; A standalone artifact (NOT part of the runtime binary package): the
-;; cross-compiler retarget files + a cross-root of `tpb32l` dependency bytecode,
+;; cross-compiler retarget files + a cross-root of `twasm32` dependency bytecode,
 ;; enough for a host Racket of the same version to cross-compile NEW packages
-;; for `tpb32l` with no clone and no emsdk. Producing it does need the emsdk,
+;; for `twasm32` with no clone and no emsdk. Producing it does need the emsdk,
 ;; since it's a step of Racket's Emscripten build. See build-wasm.md and
 ;; config.rkt `cross-sdk-layout`.
 
@@ -425,7 +431,7 @@
             dest* key (host-scheme-machine scheme) tgz))
 
 ;; Build a *pure*, package-blank cross-compiler SDK into `dest`: the
-;; cross-compiler retarget files + the base `tpb32l` cross-root, with NO app
+;; cross-compiler retarget files + the base `twasm32` cross-root, with NO app
 ;; packages. A consumer adds packages with `cross-install`. The key is
 ;; (delta, wasm-deps) only, so one SDK serves every app on that native-dep profile.
 (define (build-cross-sdk #:wasm-deps wasm-deps

@@ -1,6 +1,6 @@
 #lang racket/base
 ;; Resolve the two host toolchains that a cross build needs:
-;;   * a host Racket with the same version as the pin -- it compiles for the
+;;   * a host Racket with the same version as the clone -- it compiles for the
 ;;     target by loading the cross-compiler (`--cross-compiler`).
 ;;   * a native host Chez Scheme that has the same version and machine type as
 ;;     the one inside the host Racket -- it builds the cross-compiler.
@@ -24,7 +24,7 @@
   (unless r
     (error 'toolchain
            (string-append "no host Racket found. Pass --racket <path> to a Racket of the "
-                          "same version as the pinned tree (it loads the version-stamped xpatch).")))
+                          "same version as upstream (it loads the version-stamped xpatch).")))
   (define p (path->complete-path (if (path? r) r (string->path r))))
   (unless (file-exists? p)
     (error 'toolchain "host Racket not executable: ~a" p))
@@ -32,7 +32,7 @@
   (path->string p))
 
 ;; The version in the clone, or #f if there's no clone
-(define (pinned-racket-version)
+(define (upstream-racket-version)
   (define h (build-path clone-dir "racket" "src" "version" "racket_version.h"))
   (and (file-exists? h)
        (let ([txt (file->string h)])
@@ -98,12 +98,13 @@
 
 ;; `racket` is the result of `resolve-host-racket`; the clone must exist
 (define (resolve-host-scheme racket [explicit #f])
-  (define want-version (pinned-racket-version))
+  (define want-version (upstream-racket-version))
   (define racket-version (racket-eval racket "(version)"))
   (unless (equal? want-version racket-version)
     (error 'toolchain
-           (string-append "host Racket is version ~a, but the pinned Racket is version ~a.\n"
-                          "Pass --racket <path> to a Racket with the same version.")
+           (string-append "host Racket is version ~a, but the upstream clone is version ~a.\n"
+                          "Pass --racket <path> to a Racket with the same version, or use\n"
+                          "`racket build/main.rkt sync [<ref>]` to change the clone.")
            racket-version want-version))
   (define want (racket-scheme-identity racket))
   (define (ok? exe) (equal? (scheme-identity exe) want))

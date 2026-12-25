@@ -1,7 +1,7 @@
 #lang racket/base
 ;; Consuming the cross-compiler SDK: fetch + cross-compile NEW raco packages for
-;; the `tpb32l` target using the SDK's retarget files -- a normal host Racket, NO
-;; emsdk and NO upstream clone -- then fold their `tpb32l` `.zo` into an existing
+;; the `twasm32` target using the SDK's retarget files -- a normal host Racket, NO
+;; emsdk and NO upstream clone -- then fold their `twasm32` `.zo` into an existing
 ;; runtime's `share.data` package payload. Packages come from a catalog (by name)
 ;; and/or from local source dirs; their dependency closure already present in the
 ;; SDK's base cross-root is recognized as installed and NOT re-fetched, so only the
@@ -10,11 +10,11 @@
 ;;
 ;; The mechanism (proven host-safe):
 ;;   PLTADDONDIR=<addon> <host-racket> -G <xcfg/etc> -MCR <hostzo>:<xtgt> \
-;;     --cross-compiler tpb32l <sdk>/cross-compiler \
+;;     --cross-compiler twasm32 <sdk>/cross-compiler \
 ;;     -l- raco pkg install --scope user --deps search-auto <names...>
 ;; `-MCR` engages cross-multi mode (-C cross-installation, -M machine-independent,
 ;; two compiled roots). With BOTH roots explicit (no in-place `:` root) the host
-;; form lands in <hostzo> and the tpb32l form in <xtgt> -- nothing is written in
+;; form lands in <hostzo> and the twasm32 form in <xtgt> -- nothing is written in
 ;; place, so the host racket's OWN collects are never overwritten (the hazard that
 ;; bricked the host racket once already; see the memory note). `--scope user` +
 ;; `PLTADDONDIR` confines the new packages to a throwaway addon dir, never the
@@ -24,7 +24,7 @@
 ;; at the SDK cross-root (so the base package set is seen as ALREADY INSTALLED --
 ;; only the app's delta is fetched + compiled) while leaving `collects` on the host
 ;; racket (host-form expansion). `lib-dir`'s `system.rktd` carries `target-machine
-;; tpb32l`; without it the cross-compile silently emits HOST bytecode.
+;; twasm32`; without it the cross-compile silently emits HOST bytecode.
 (require racket/file
          racket/path
          racket/string
@@ -41,7 +41,7 @@
 (provide cross-install)
 
 ;; The subprocess strip helper (run under the host racket + cross flags so
-;; `binary-lib`'s `fixup-zo` can read tpb32l `.zo`). See build/strip-catalog.rkt.
+;; `binary-lib`'s `fixup-zo` can read twasm32 `.zo`). See build/strip-catalog.rkt.
 (define-runtime-path strip-catalog-helper "strip-catalog.rkt")
 
 ;; Strip mode for the built-package catalog (pkg/strip's `generate-stripped-
@@ -49,7 +49,7 @@
 ;; prunes `build-deps`. `'built` keeps source + `.zo` (same payload size) and never
 ;; reads a `.zo` -- a host-safe way to validate the pipeline. Either way the strip
 ;; runs in the cross subprocess (build/strip-catalog.rkt), so `binary-lib`'s
-;; `fixup-zo`/`info` `.zo` reads decode tpb32l via the cross xpatch. See
+;; `fixup-zo`/`info` `.zo` reads decode twasm32 via the cross xpatch. See
 ;; build-wasm.md "Binary-only packages via the catalog".
 (define STRIP-MODE 'binary-lib)
 
@@ -137,7 +137,7 @@
                    pstr name dry-out)])))
      (and changed? name))))
 
-;; Compile the named packages' collections to tpb32l, reusing the host-safe cross
+;; Compile the named packages' collections to twasm32, reusing the host-safe cross
 ;; discipline (`-MCR hostzo:xtgt`, `-G` cross config, PLTADDONDIR addon). Called
 ;; with ALL staged package names so a single setup compiles the whole closure in
 ;; dependency order against the (already patched) source -- dependents thus see
@@ -174,21 +174,21 @@
   (define target (list #"pkgs" (string->bytes/utf-8 pkgname)))
   (if (string? coll) (list coll target) (list 'root target)))
 
-;; Harvest the tpb32l `.zo`/`.dep` the cross-install wrote into `xtgt` (which
+;; Harvest the twasm32 `.zo`/`.dep` the cross-install wrote into `xtgt` (which
 ;; mirrors absolute source paths) back to their real locations -- but ONLY those
 ;; under `scope` (the addon package tree). This is load-bearing: `xtgt` also holds
 ;; the target form of any HOST-collects module the build recompiled (the new
 ;; package's dependency closure); copying those back would overwrite the host
-;; racket's bytecode with tpb32l. Returns the count.
+;; racket's bytecode with twasm32. Returns the count.
 ;;
 ;; `info_rkt.zo`/`.dep` are deliberately SKIPPED: `get-info/full` (called by
 ;; `pkg-link-entry`, the strip, and `create-dirs-catalog`) would LOAD an in-place
-;; `compiled/info_rkt.zo`, and a tpb32l (or wrong-version) one traps the host
-;; orchestrator (`fasl-read: incompatible ... machine-type 'tpb32l`). With it
+;; `compiled/info_rkt.zo`, and a twasm32 (or wrong-version) one traps the host
+;; orchestrator (`fasl-read: incompatible ... machine-type 'twasm32`). With it
 ;; absent, `get-info` falls back to the always-present SOURCE `info.rkt` --
 ;; host-safe under any orchestrator version. `info.rkt` is setup/pkg metadata, not
 ;; loaded at program runtime, so the payload doesn't need its `.zo` (the final
-;; cross `raco setup` regenerates it for tpb32l if anything wants it).
+;; cross `raco setup` regenerates it for twasm32 if anything wants it).
 (define (harvest! xtgt scope)
   (define scope-str (string-append (path->string scope) "/"))
   (for/sum ([p (in-directory xtgt)]
@@ -216,7 +216,7 @@
 
 ;; Write the base-as-installed cross config into `etc-dir`/config.rktd: the SDK
 ;; cross-root is seen as ALREADY INSTALLED (pkgs-dir/links-file) and the cross
-;; target is tpb32l (lib-dir's system.rktd), while `collects` stays on the host
+;; target is twasm32 (lib-dir's system.rktd), while `collects` stays on the host
 ;; racket (host-form expansion). `catalogs` chooses where NEW packages are fetched
 ;; from: `(list #f)` is the default network catalog (the staging pass); `(list
 ;; <local> #f)` prefers a local built-package catalog then the network (the final
@@ -303,10 +303,10 @@
     [else
      (error 'cross-install "raco pkg install failed (exit ~a) for ~a -- see output above" code what)]))
 
-;; Strip each staged (in-place tpb32l-compiled) package under `staged` into
+;; Strip each staged (in-place twasm32-compiled) package under `staged` into
 ;; `cat-pkgs` and (re)build the dirs-catalog index at `cat-index`, by running the
 ;; strip helper as a host-racket subprocess WITH the cross flags (so `binary-lib`'s
-;; `fixup-zo` can read tpb32l `.zo` -- see build/strip-catalog.rkt). A package is
+;; `fixup-zo` can read twasm32 `.zo` -- see build/strip-catalog.rkt). A package is
 ;; stripped once and reused; a STRIP-MODE change (recorded in `.strip-mode`)
 ;; rebuilds the catalog package dirs + index.
 (define (strip-into-catalog! #:racket racket #:cc-dir cc-dir #:config-etc config-etc
@@ -333,7 +333,7 @@
 
 ;; (Steps 1-4) Build/refresh the persistent, SDK-keyed built-package catalog at
 ;; `catalog-dir` for the catalog packages `pkg-names`: stage-install them (+ their
-;; non-base dependency closure) for tpb32l from the network, harvest the `.zo` in
+;; non-base dependency closure) for twasm32 from the network, harvest the `.zo` in
 ;; place, strip each into `build-catalog/pkgs`, and (re)build the dirs-catalog
 ;; index. The staging tree + compile shadows persist across runs (`--skip-installed`
 ;; -> incremental) so the catalog ACCUMULATES. Returns a `file://` catalog URL, or
@@ -354,7 +354,7 @@
      (for ([d (list install-root hostzo xtgt cat-pkgs cat-index)]) (make-directory* d))
      (write-xconfig! xcfg #:pkgs-dir cross-pkgs #:links cross-links #:lib cross-lib
                      #:catalogs (list #f))
-     ;; Fetch the requested packages + their closure for tpb32l WITHOUT compiling
+     ;; Fetch the requested packages + their closure for twasm32 WITHOUT compiling
      ;; (`--no-setup`), so repo-side source patches land BEFORE anything is built.
      ;; `--skip-installed` keeps it incremental (only new packages fetched).
      (run-install #:racket racket #:cc-dir cc-dir #:config-etc xcfg
@@ -365,7 +365,7 @@
      (unless ap (error 'refresh-pkg-catalog! "no packages staged under ~a" install-root))
      ;; Apply any repo-side source patches to the staged source, then compile the
      ;; WHOLE staged closure in one dependency-ordered setup -- so the catalog
-     ;; archives PATCHED tpb32l `.zo` and every dependent is built against the
+     ;; archives PATCHED twasm32 `.zo` and every dependent is built against the
      ;; patched source (not just the patched packages themselves). Must happen
      ;; before the harvest/strip (which captures the compiled tree). See
      ;; `discover-pkg-patches` / build-wasm.md "Text / Pango".
@@ -376,18 +376,18 @@
      (setup-pkgs! #:racket racket #:cc-dir cc-dir #:config-etc xcfg
                   #:hostzo hostzo #:xtgt xtgt #:addon install-root #:names staged)
      (define harvested (harvest! xtgt ap))
-     (info-msg "staged ~a tpb32l artifact(s); stripping into the catalog (~a)" harvested STRIP-MODE)
+     (info-msg "staged ~a twasm32 artifact(s); stripping into the catalog (~a)" harvested STRIP-MODE)
      (strip-into-catalog! #:racket racket #:cc-dir cc-dir #:config-etc xcfg
                           #:hostzo hostzo #:xtgt xtgt
                           #:staged ap #:cat-pkgs cat-pkgs #:cat-index cat-index)
      (string-append "file://" (path->string (real cat-index)))]))
 
-;; Fetch + cross-compile the app's packages for tpb32l and fold their tpb32l `.zo`
+;; Fetch + cross-compile the app's packages for twasm32 and fold their twasm32 `.zo`
 ;; into the runtime `share.data`, emsdk-free. Two passes: (1) `refresh-pkg-catalog!`
 ;; builds/extends the SDK-keyed built-package catalog at `catalog-dir` for the
 ;; catalog packages `pkg-names`; (2) a final consume installs `pkg-names` FROM that
 ;; catalog (selecting just this app's closure) plus the local package dirs
-;; `local-pkgs` by `--copy` (locals stay source), harvests the tpb32l delta, and
+;; `local-pkgs` by `--copy` (locals stay source), harvests the twasm32 delta, and
 ;; extends `existing-data`'s bytecode + links.rktd into `dest`/
 ;; share.data{,.js}. `racket` is an explicit host Racket (else resolved) and MUST
 ;; match the SDK's recorded racket-version. `work` is the final-pass scratch (kept
@@ -432,7 +432,7 @@
                               (make-directory* d) d)))
   (define addon  (build-path work "final-addon"))      ; user scope (this app's pkgs)
   (define hostzo (build-path work "final-hostzo"))     ; host-form shadow (reusable)
-  (define xtgt   (build-path work "final-xtgt"))       ; tpb32l target root (reusable)
+  (define xtgt   (build-path work "final-xtgt"))       ; twasm32 target root (reusable)
   (define xcfg   (build-path work "final-xcfg" "etc")) ; cross config (catalog-as-source)
   ;; --- pass 1: build/refresh the SDK-keyed built-package catalog ----------
   (define cat-url
@@ -465,11 +465,11 @@
                  #:hostzo hostzo #:xtgt xtgt #:addon addon #:work work
                  #:src-args (list "--copy" (path->string d*))
                  #:what (format "local package ~a" d*)))
-  ;; --- harvest the tpb32l delta -------------------------------------------
+  ;; --- harvest the twasm32 delta -------------------------------------------
   (define ap (addon-pkgs-dir addon))
   (unless ap (error 'cross-install "no packages landed in the addon scope under ~a" addon))
   (define harvested (harvest! xtgt ap))
-  (info-msg "harvested ~a tpb32l artifact(s) into the addon package tree" harvested)
+  (info-msg "harvested ~a twasm32 artifact(s) into the addon package tree" harvested)
   ;; The new packages are the directories the install dropped under the addon's
   ;; pkgs/ (pkgs.rktd, the addon's pkg db, is a file -- skipped; the runtime
   ;; resolves `require` via links.rktd, not the pkg db).
@@ -478,7 +478,7 @@
                #:when (directory-exists? (build-path ap p)))
       (cons (path->string p) (build-path ap p))))
   (when (null? new-pkgs) (error 'cross-install "the install added no packages"))
-  ;; Verify each REQUESTED package actually compiled (has a tpb32l `.zo` after the
+  ;; Verify each REQUESTED package actually compiled (has a twasm32 `.zo` after the
   ;; harvest) -- a genuine compile failure can ALSO end with the tolerated
   ;; "packages installed, although setup reported errors" message, so confirm the
   ;; bytecode is really there rather than ship a half-built payload.
@@ -495,7 +495,7 @@
         (and (file-exists? p) (regexp-match? #rx"\\.zo$" (path->string p)))))
     ;; A meta/distribution package (e.g. rhombus-main-distribution) ships only an
     ;; info.rkt -- there's no target source to compile, so it correctly yields no
-    ;; tpb32l .zo (info.rkt compiles to the host shadow, read by host setup, not
+    ;; twasm32 .zo (info.rkt compiles to the host shadow, read by host setup, not
     ;; the addon tree). Only flag a package that HAS compilable source yet produced
     ;; no bytecode -- that's the genuine half-built-payload failure.
     (define has-src?
@@ -505,7 +505,7 @@
              (not (equal? "info.rkt" (path->string (file-name-from-path p)))))))
     (when (and has-src? (not has-zo?))
       (error 'cross-install
-             "requested package ~a did not cross-compile (no tpb32l .zo) -- see output above" r)))
+             "requested package ~a did not cross-compile (no twasm32 .zo) -- see output above" r)))
   ;; --- merge collection links + extend share.data -------------------------
   (define links-additions
     (for/list ([np (in-list new-pkgs)]) (pkg-link-entry (cdr np) (car np))))

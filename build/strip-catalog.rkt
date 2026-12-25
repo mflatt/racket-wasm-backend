@@ -1,16 +1,16 @@
 #lang racket/base
-;; Subprocess strip: re-emit each staged, in-place tpb32l-compiled package as a
+;; Subprocess strip: re-emit each staged, in-place twasm32-compiled package as a
 ;; stripped package directory (`pkg/strip`'s `generate-stripped-directory`) and
 ;; (re)build a `pkg/dirs-catalog` index over the result.
 ;;
 ;; This runs as a SUBPROCESS of the host racket WITH the cross flags
-;;   <host-racket> -G <etc> -MCR <hostzo>:<xtgt> --cross-compiler tpb32l <cc> \
+;;   <host-racket> -G <etc> -MCR <hostzo>:<xtgt> --cross-compiler twasm32 <cc> \
 ;;                 strip-catalog.rkt <staged-pkgs> <cat-pkgs> <mode> <cat-index>
 ;; (spawned by build/consume.rkt's `strip-into-catalog!`). The cross context is
 ;; load-bearing for `'binary-lib`: that mode's `fixup-zo` `(read)`s each module
-;; `.zo` with `read-accept-compiled`, and only the cross xpatch can decode tpb32l
+;; `.zo` with `read-accept-compiled`, and only the cross xpatch can decode twasm32
 ;; target fasl on the host -- a plain host racket traps with `fasl-read:
-;; incompatible ... machine-type 'tpb32l`. `get-info/full` (here and in
+;; incompatible ... machine-type 'twasm32`. `get-info/full` (here and in
 ;; `create-dirs-catalog`) resolves host-form bytecode the same way. See
 ;; build-wasm.md "Binary-only packages via the catalog".
 (require racket/cmdline
@@ -29,8 +29,8 @@
 
 (make-directory* cat-pkgs)
 ;; `strip-binary-compile-info #f`: never recompile a stripped `info.rkt` on the
-;; HOST -- that would inject host bytecode into a tpb32l package. The final cross
-;; `raco setup` compiles it for tpb32l if anything needs it.
+;; HOST -- that would inject host bytecode into a twasm32 package. The final cross
+;; `raco setup` compiles it for twasm32 if anything needs it.
 (parameterize ([strip-binary-compile-info #f])
   (for ([name (in-list (directory-list staged))]
         #:when (directory-exists? (build-path staged name)))

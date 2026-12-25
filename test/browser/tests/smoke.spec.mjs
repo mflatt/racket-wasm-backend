@@ -68,3 +68,28 @@ test('places: a place runs, communicates, and prints', async ({ page }) => {
   expect(out).toContain('place says 42');
   expect(out).toContain('printed in place');
 });
+
+// Decoding and encoding go through libpng and libjpeg bindings in draw-lib. A
+// binding whose type doesn't match the C function traps and kills the runtime.
+test('racket/draw reads and writes PNG and JPEG', async ({ page }) => {
+  await gotoIde(page);
+  const out = await loadAndRun(page, `#lang racket
+(require racket/draw)
+(define bm (make-bitmap 12 10))
+(define dc (send bm make-dc))
+(send dc set-brush "red" 'solid)
+(send dc draw-rectangle 0 0 12 10)
+(for ([kind '(png jpeg)])
+  (define o (open-output-bytes))
+  (send bm save-file o kind)
+  (for ([mode (list kind (if (eq? kind 'png) 'png/alpha 'jpeg/alpha))])
+    (define b (read-bitmap (open-input-bytes (get-output-bytes o)) mode))
+    (define px (make-bytes 4))
+    (send b get-argb-pixels 6 5 1 1 px)
+    (printf "~a ~ax~a red=~a\\n" mode (send b get-width) (send b get-height)
+            (and (> (bytes-ref px 1) 240) (< (bytes-ref px 2) 16)))))
+`);
+  for (const mode of ['png', 'png/alpha', 'jpeg', 'jpeg/alpha']) {
+    expect(out).toContain(`${mode} 12x10 red=#t`);
+  }
+});

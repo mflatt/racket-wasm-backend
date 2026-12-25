@@ -1,7 +1,7 @@
 #lang racket/base
-;; Central configuration for the racket-wasm build orchestrator: the pinned
-;; upstream commit (read from ../upstream.lock), default package / native-dep
-;; selection, and the on-disk layout under .work/.
+;; Central configuration for the racket-wasm build orchestrator: where upstream
+;; Racket comes from, the target machine type, and the on-disk layout under
+;; .work/.
 (require racket/runtime-path
          racket/path
          racket/file
@@ -33,7 +33,7 @@
 ;; Repo-side source patches applied to CATALOG packages during the clone-free
 ;; consume (build/consume.rkt `discover-pkg-patches`): `package-patches/<pkg>/
 ;; *.patch`. Folded into the delta-hash so editing one yields a fresh SDK/catalog
-;; (its tpb32l .zo depend on the patch). See build-wasm.md "Text / Pango".
+;; (its twasm32 .zo depend on the patch). See build-wasm.md "Text / Pango".
 (define package-patches-dir (at-root "package-patches"))
 
 ;; The repo's canonical app: the DrRacket-like IDE / web-repl, built like any
@@ -90,28 +90,25 @@ full texts are included here:
   * racket/  -- upstream Racket and the Chez Scheme runtime it embeds
                 (Apache 2.0, MIT, LGPL, GPL, and the libscheme license).
   * deps/    -- the native C libraries linked into the WebAssembly runtime
-                (always libffi; the cairo/pango drawing stack and others when
-                the build selects them). One subdirectory per bundled library.
+                (the cairo/pango drawing stack and others, when the build
+                selects them). One subdirectory per bundled library.
 
 Your use of the distributed runtime is subject to all of the above licenses.
 EOF
 )
 
-;; --- pinned upstream ----------------------------------------------------
+;; --- upstream -----------------------------------------------------------
+;;
+;; There is no pinned commit. A build uses whatever commit the clone is at, and
+;; `sync` (upstream.rkt) moves the clone to the latest one. The commit is part of
+;; the build key, so outputs from different commits are never confused.
 
-(define upstream-lock-path (at-root "upstream.lock"))
-
-(define upstream-lock
-  (call-with-input-file upstream-lock-path read))
-
-(define (lock-ref key)
-  (hash-ref upstream-lock key
-            (lambda () (error 'config "upstream.lock missing key: ~a" key))))
+(define upstream-url "https://github.com/racket/racket.git")
 
 ;; Where to fetch from, if not `upstream-url`: a Git repository URL or path in
 ;; the environment variable RACKET_WASM_UPSTREAM or in an (unversioned) file
-;; "upstream.local". That's useful for a pin that isn't pushed yet. It doesn't
-;; affect the build key, since `upstream-sha` determines the content.
+;; "upstream.local". That's useful for commits that aren't pushed yet. It doesn't
+;; affect the build key, since the commit determines the content.
 (define upstream-local-path (at-root "upstream.local"))
 (define (upstream-fetch-url)
   (or (getenv "RACKET_WASM_UPSTREAM")
@@ -120,8 +117,10 @@ EOF
              (and (not (string=? s "")) s)))
       upstream-url))
 
-(define upstream-url  (lock-ref 'url))
-(define upstream-sha  (lock-ref 'sha))
+;; The commit, branch, or tag to use: normally "HEAD", which is the default
+;; branch of a public repository or whatever is checked out in a local one. The
+;; environment variable RACKET_WASM_REF overrides that.
+(define (upstream-ref) (or (getenv "RACKET_WASM_REF") "HEAD"))
 
 ;; --- build defaults -----------------------------------------------------
 ;;
@@ -134,7 +133,7 @@ EOF
 (define default-host-racket #f)   ; same-version host Racket (raco cross-server)
 
 ;; The target Chez machine type for the WASM build.
-(define target-machine "tpb32l")
+(define target-machine "twasm32")
 
 ;; The runtime proper: what the emcc links + `pack-packages` produce, split by
 ;; surface. A build always produces (and the cache always stores) both surfaces;
@@ -185,10 +184,10 @@ EOF
 ;;
 ;; A standalone artifact, distributed SEPARATELY from the runtime binary
 ;; package (build/stages.rkt `build-cross-sdk`): the cross-compiler retarget
-;; files + a cross-root of `tpb32l` dependency bytecode (sources + .zo), enough
+;; files + a cross-root of `twasm32` dependency bytecode (sources + .zo), enough
 ;; for a host Racket of the same version to cross-compile NEW raco packages for
-;; `tpb32l` with no clone and no emsdk. (Creating the SDK does need the emsdk,
-;; because Racket's build is configured for Emscripten as a whole.) The cross-compiler and the `tpb32l` .zo
+;; `twasm32` with no clone and no emsdk. (Creating the SDK does need the emsdk,
+;; because Racket's build is configured for Emscripten as a whole.) The cross-compiler and the `twasm32` .zo
 ;; are emscripten-INDEPENDENT (pure target bytecode); only the C runtime is
 ;; emscripten. See build-wasm.md "Cross-compiler SDK".
 
@@ -210,7 +209,7 @@ EOF
    (for/list ([n (in-list cross-sdk-retarget-names)])
      (cons (build-path "cross-compiler" n) (build-path em-build-dir n)))
    (list
-    ;; Sources plus `tpb32l` bytecode in place. The build keeps the latter in a
+    ;; Sources plus `twasm32` bytecode in place. The build keeps the latter in a
     ;; separate tree that mirrors absolute paths, with just "compiled"
     ;; directories, so the two trees can be merged.
     (cons (build-path "cross-root" "collects") collects)
@@ -222,9 +221,9 @@ EOF
     (cons (build-path "cross-root" "share" "pkgs") (build-path base-share-dir "pkgs"))
     (cons (build-path "cross-root" "share" "links.rktd")
           (build-path base-share-dir "links.rktd"))
-    ;; `lib/system.rktd` carries `target-machine tpb32l`; the consumer's running
+    ;; `lib/system.rktd` carries `target-machine twasm32`; the consumer's running
     ;; racket reads it (via the cross config's `find-lib-dir`) to know it must
-    ;; cross-compile for tpb32l rather than the host machine. Without it the
+    ;; cross-compile for twasm32 rather than the host machine. Without it the
     ;; cross-compile silently emits HOST bytecode -- see build/consume.rkt and
     ;; build-wasm.md "Consuming the cross-compiler SDK".
     (cons (build-path "cross-root" "lib" "system.rktd")

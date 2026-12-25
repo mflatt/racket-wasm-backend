@@ -3,25 +3,26 @@
 This document is the design record for the port: how the build works, the native
 dependency recipes, the browser runtime, known traps, and why things are the way
 they are. The orchestrator (`build/main.rkt`) builds *unmodified* upstream
-Racket at the commit in `upstream.lock` and adds this project's parts through
+Racket and adds this project's parts through
 hooks that upstream's Emscripten build provides.
 
 > **History.** The port started as a fork of Racket and then became a set of
 > patches plus an overlay on upstream. Upstream Racket CS now supports
 > Emscripten directly (see "Cross-compiling for WebAssembly via Emscripten" in
 > its `racket/src/README.txt`), so there are no patches to Racket or Chez Scheme
-> any more. Sections below that describe measurements from the patched era say
-> so.
+> any more. Then Chez Scheme gained the `wasm32` and `twasm32` machine types, which
+> replaced the bytecode-based `tpb32l`, and the build stopped pinning an upstream
+> commit. Sections below that describe measurements from the patched era say so.
 
 ## Building on upstream's Emscripten support
 
 ### What upstream provides
 
-- A configuration, `configure --host=wasm32-unknown-emscripten`, that builds
-  `racket.js` + `racket.wasm`, and compiles the boot files' machine code (as
-  "pb chunks") to WebAssembly. `--enable-pthread` selects the threaded
-  machine type `tpb32l`, with Racket running in a pthread
-  (`-sPROXY_TO_PTHREAD`) and places enabled.
+- A configuration, `configure --enable-wasm`, that builds `racket.js` +
+  `racket.wasm`. The machine type is `twasm32`, where Scheme code is compiled
+  directly to WebAssembly, whether ahead of time or at run time (`eval`, the REPL,
+  loading a module from source). Racket runs in a pthread (`-sPROXY_TO_PTHREAD`),
+  and places are enabled. The WebAssembly engine must support tail calls.
 - An entry point that sets up boot files, collections, and configuration. Boot
   files and the main collections are *embedded in* `racket.wasm`
   (`--embed-file`); there is no `.data` file.
@@ -55,7 +56,7 @@ the hooks above. For a given native-dependency set, it
    - **browser**: `racket-web.{js,wasm}`, with WASMFS, a pthread pool, the
      console rings, and exports that `shell-worker.js` needs.
 
-The clone in `.work/racket` stays clean. `build/upstream.rkt` checks out the pin
+The clone in `.work/racket` stays clean. `build/upstream.rkt` checks it out
 and nothing is ever written over it, except ignored files: `make fetch-pb` adds
 Chez Scheme's portable boot files when a host Chez Scheme has to be built.
 
@@ -65,7 +66,7 @@ Details worth knowing:
   upstream's own flags, so our `EXPORTED_FUNCTIONS` and
   `EXPORTED_RUNTIME_METHODS` must repeat upstream's entries
   (`upstream-exported-functions`, `upstream-runtime-methods`). Compare with
-  `em-link-flags` in the clone's `racket/src/cs/c/build.zuo` on a pin bump.
+  `em-link-flags` in the clone's `racket/src/cs/c/build.zuo` after a `sync`.
 - **`mainScriptUrlOrBlob` must be listed in `INCOMING_MODULE_JS_API`.** Recent
   `emcc` versions dropped it from the default list and then *silently ignore*
   the property. The pthread workers then load `shell-worker.js` instead of
@@ -82,8 +83,8 @@ Details worth knowing:
 
 ### Host Racket and host Chez Scheme
 
-Cross-compiling needs a host Racket with the same version as the pin and a host
-Chez Scheme that exactly matches the pinned Chez Scheme version (including its
+Cross-compiling needs a host Racket with the same version as the clone and a host
+Chez Scheme that exactly matches the clone's Chez Scheme version (including its
 pre-release number). `build/toolchain.rkt` finds them:
 
 - `--racket <exe>`, or else `racket` in `PATH`. The version is compared to the
@@ -94,23 +95,42 @@ pre-release number). `build/toolchain.rkt` finds them:
   `.work/host-chez`.
 
 The bootstrap uses `make fetch-pb` plus Chez Scheme's own `configure --threads`.
-Upstream can also bootstrap Chez Scheme by running its compiler in Racket
-(`--enable-racket` without `--enable-scheme`), but that fails at the current pin
-with `foreign-entry?: undefined`: `ChezScheme/s/back.ss` uses `foreign-entry?`
-at load time, and the Racket simulation in `rktboot` doesn't define it.
+Upstream can also find or bootstrap Chez Scheme itself (`--enable-racket=auto`, the
+default for `--enable-wasm`). We pass both explicitly because the package steps
+need the same host Racket that built the cross-compiler.
 
-### Using a pin that isn't pushed yet
+### Which upstream commit is used
 
-`upstream.lock` has the public URL. To fetch from a different repository, such
-as a local checkout with unpushed commits, set `RACKET_WASM_UPSTREAM` or put the
-URL or path in `upstream.local` (which is ignored by git). The pin's SHA is what
-identifies the build either way.
+No commit is pinned, because this project relies only on hooks that upstream
+documents. The rules, implemented in `build/upstream.rkt`, are
+
+- The first build clones the latest commit. After that, a build uses whatever
+  commit the clone is at, so it doesn't change unexpectedly.
+- `racket build/main.rkt sync` moves the clone to the latest commit, and
+  `sync <ref>` moves it to a specific branch, tag, or commit (as a full SHA, since
+  `git fetch` doesn't accept an abbreviated one).
+- Setting `RACKET_WASM_REF` to a full SHA requests that commit for a build, and
+  the clone is moved to it if necessary. CI does this so that all steps agree.
+
+The commit is still part of the build key and is recorded in the metadata of
+every output, so a build can be reproduced with `sync <sha>`. Computing the key
+when there's no clone uses `git ls-remote`, so a cached build doesn't need a clone.
+`app --runtime <pkg>` accepts the package's commit, whatever it is.
+
+A `sync` can reach a Racket version that is newer than the host Racket. The
+build reports that as an error; update the host Racket or `sync` to an older
+commit.
+
+To fetch from a different repository, such as a local checkout with unpushed
+commits, set `RACKET_WASM_UPSTREAM` or put the URL or path in `upstream.local`
+(which is ignored by git). The "latest" commit is then whatever that repository has
+checked out. Uncommitted changes are not included.
 
 ### Commands
 
 | step | command |
 |---|---|
-| check out the pin | `racket build/main.rkt sync` (also automatic on a build) |
+| get the latest upstream | `racket build/main.rkt sync` (automatic only when there's no clone) |
 | build an app | `racket build/main.rkt app apps/ide [--racket ..] [--scheme ..]` |
 | serve an app | `racket build/main.rkt serve apps/ide/dist 8123` |
 | run the core tests | `test/node/run-tests.sh` |
@@ -128,13 +148,25 @@ package manager), plus `meson`, `ninja`, `cmake`, and `pkg-config` for the
   A stale server that still holds the port silently serves an old runtime, which
   has led to wrong conclusions more than once; check the boot banner.
 - **There are no sockets.** `tcp-connect` and `tcp-listen` raise
-  `exn:fail:network` promptly on both surfaces. If they ever hang after a pin
-  bump, suspect a helper pthread in rktio's name lookup that needs the
+  `exn:fail:network` promptly on both surfaces. If they ever hang after a
+  `sync`, suspect a helper pthread in rktio's name lookup that needs the
   runtime's main thread to make progress.
-- **Fixnums are 30 bits** on `tpb32l`, so bignums appear much sooner than on a
+- **Fixnums are 30 bits** on `twasm32`, so bignums appear much sooner than on a
   64-bit platform.
 
-### Native library deps (libffi + the Cairo/Pango stack)
+- **DrRacket is at Firefox's limit on executable memory.** Firefox (tested with
+  162 on Apple Silicon) allows about 2 GB of compiled code per process, and even a
+  trivial module can take 128 KB of it: a test page failed after 16,348 modules
+  with one tiny function each. The `twasm32` kernel creates a module each time that
+  it installs code, and starting DrRacket creates about 8,000 (290 MB of
+  WebAssembly), most of them under 16 KB. Startup in a fresh Firefox succeeded in
+  most runs but not all, and reloading the page failed every time, with "failed to
+  allocate executable memory for module" and then an abort. Terminating the old
+  worker on `pagehide` or waiting 10 seconds after a reload doesn't help. The fix
+  would be for the kernel to create fewer modules (see `wasm32_instantiate_at` in
+  `ChezScheme/c/pb.c`). Chromium runs DrRacket without this problem.
+
+### Native library deps (the Cairo/Pango stack)
 
 Cross-compiled native libraries are built by the recipe driver in `wasm-deps/`:
 
@@ -142,13 +174,15 @@ Cross-compiled native libraries are built by the recipe driver in `wasm-deps/`:
 wasm-deps/build-deps.sh --root .work/deps --out .work/deps/out-draw --deps draw
 ```
 
-`build/em-build.rkt` runs it before configuring Racket, because the Chez Scheme
-kernel needs libffi's headers. `--deps` is a list of recipe names from
+`build/em-build.rkt` runs it before configuring Racket. `--deps` is a list of recipe names from
 `wasm-deps/deps/`, plus the group alias **`draw`**, which expands to the
-`racket/draw` stack (`libpng pixman freetype pcre2 expat glib libjpeg-turbo
+`racket/draw` stack (`libffi libpng pixman freetype pcre2 expat glib libjpeg-turbo
 fontconfig cairo harfbuzz pango`, in leaf→root order; fontconfig must precede
 cairo, and harfbuzz must precede pango). An app selects deps with `'wasm-libs`
-in its manifest or `--wasm-deps`. **libffi is always built first.**
+in its manifest or `--wasm-deps`. Racket itself needs none of
+them. In particular, **libffi is only for GLib** (gobject calls it), and it's added
+automatically with `glib`; `twasm32` compiles foreign calls and callbacks directly
+to WebAssembly, unlike the earlier `tpb32l` target.
 
 Each dep is built in `<root>/build-<name>-em/`, and a manifest hash there skips
 the build when nothing changed. Two outputs go in `--out`:
@@ -199,7 +233,7 @@ runtime + glue, plus a different page surface, into a different output dir."
 ```racket
 (make-wasm-racket #:dest "out"
                   #:pkgs '(draw-lib)      ; -> PKGS  ('() = core only)
-                  #:wasm-libs '(draw)     ; -> WASM_DEPS ('() = libffi only)
+                  #:wasm-libs '(draw)     ; -> WASM_DEPS ('() = none)
                   #:public "app/public")  ; the page surface (html/js/rkt)
 ```
 
@@ -272,8 +306,8 @@ the `[{name, code}, …]` JSON, splices it in place of the token, and writes
 
 #### Runtime cache (build isolation)
 
-The runtime binary + package payload are fully determined by the **pinned
-upstream SHA**, a **hash of this repo's build inputs** (`build/em-build.rkt`,
+The runtime binary + package payload are fully determined by the **upstream
+commit SHA**, a **hash of this repo's build inputs** (`build/em-build.rkt`,
 `runtime-glue/{c,fonts}`, `node-load-share.js`, `wasm-deps/`, and
 `package-patches/`; the metadata still calls it `delta-hash`), the native-dep
 selection (**`WASM_DEPS`**), the package set, the **local packages** (hashed by
@@ -316,13 +350,13 @@ path that an external consumer uses:
   (build inputs, `wasm-deps`, link JS, target).
 - **Pure SDK** (`ensure-sdk!`) -- `build-em-content!` runs upstream's
   `em-content` target, and `package-cross-sdk` collects the result (retarget
-  files + `tpb32l` cross-root). Keyed by **(build inputs, `wasm-deps`)**: one SDK
+  files + `twasm32` cross-root). Keyed by **(build inputs, `wasm-deps`)**: one SDK
   serves every app on that native-dep profile. Upstream configures the kernel for
   Emscripten first, so *producing* an SDK needs `emcc` (it didn't in the patched
   era); *using* one doesn't.
 - **App payload** (`ensure-app-payload!` -> `cross-install`, **clone-free,
   emsdk-free**) -- the only place the app's `pkgs`/`local-pkgs` flow. It
-  cross-compiles them to `tpb32l` against the SDK **via a built-package catalog**
+  cross-compiles them to `twasm32` against the SDK **via a built-package catalog**
   (next paragraph) and folds their bytecode into the base `share.data`
   (`extend-data-package!`), writing the extended `share.data`/`share.data.js` into
   `work-dir/app-payload-cache/<pkg-key>/`. `build-runtime` copies that over dist's
@@ -336,7 +370,7 @@ package set registers as installed** and only the app's delta is fetched +
 compiled) while `collects` stays on the host racket (host-form expansion). It is
 host-safe by construction: `PLTADDONDIR` confines new packages to a throwaway
 addon, and `-MCR <hostzo>:<xtgt>` (no in-place root) keeps every `.zo` out of the
-host trees. `lib-dir`'s `system.rktd` makes the cross target `tpb32l`.
+host trees. `lib-dir`'s `system.rktd` makes the cross target `twasm32`.
 
 1. **Stage + catalog** (`refresh-pkg-catalog!`) -- stage-install the catalog
    `pkgs` (+ their non-base closure) from the network into a **persistent,
@@ -348,12 +382,12 @@ host trees. `lib-dir`'s `system.rktd` makes the cross target `tpb32l`.
    (`setup-pkgs!`). Compiling everything in one pass (rather than the old
    install-all-then-recompile-just-the-patched-packages) ensures **dependents are
    built against the patched source**, not the unpatched version. Then harvest
-   the `tpb32l` `.zo` in place, then re-emit each package through `pkg/strip`
+   the `twasm32` `.zo` in place, then re-emit each package through `pkg/strip`
    (`generate-stripped-directory`) into `build-catalog/pkgs/` and (re)build a
    `pkg/dirs-catalog` index over it -- the strip + index run as a **cross
    subprocess** (`build/strip-catalog.rkt`, see below). The catalog **accumulates**
    (`--skip-installed`
-   -> incremental) and is keyed by the SDK because its `tpb32l` `.zo` depend on
+   -> incremental) and is keyed by the SDK because its `twasm32` `.zo` depend on
    the build inputs + `wasm-deps`. The strip `STRIP-MODE` is the size knob: `'built`
    keeps source (a pure copy that never reads a `.zo` -- host-safe), `'binary-lib`
    drops source/docs (`.zo`-only). See "Binary-only packages via the catalog".
@@ -361,7 +395,7 @@ host trees. `lib-dir`'s `system.rktd` makes the cross target `tpb32l`.
    local built catalog** (`catalogs (<file://build-catalog> #f)`) into a fresh
    addon, selecting just this app's closure out of the (possibly multi-app)
    catalog; `local-pkgs` install by `--copy` (they stay source -- they're tiny and
-   you may be editing them). Harvest the `tpb32l` delta, verify each requested
+   you may be editing them). Harvest the `twasm32` delta, verify each requested
    package produced a `.zo`, merge `/racket/share/links.rktd`, and `extend-data-package!`.
 
 Both passes keep their hostzo/xtgt compile shadows (staging's under the catalog
@@ -393,7 +427,7 @@ under `'components`, the *inputs* that produced it: `upstream-sha`/`upstream-url
 `delta-hash`, `wasm-deps`, `pkgs`, `local-pkgs` (each `(basename . content-hash)`),
 the surface-tagged `link-js` component (or `#f`), and `target`. It also records
 the build's `racket-version` -- **informational provenance only, deliberately
-*not* part of the key** (the pin determines the version, and the host must match). `build/cache.rkt` is the single source of truth:
+*not* part of the key** (the commit determines the version, and the host must match). `build/cache.rkt` is the single source of truth:
 `build-key-components` builds the components hash, `key-from-components` hashes it
 into the key,
 and `build-key` composes the two.
@@ -451,7 +485,7 @@ survives cache hits and the clone-free `--runtime` path. `cache-complete?` takes
 license collection is rebuilt once.
 
 **Deps are found by scanning** `.work/deps` for `build-<name>-em` dirs --
-exactly the wasm-deps recipes that ran (libffi always + whatever `WASM_DEPS` /
+exactly the wasm-deps recipes that ran (whatever `WASM_DEPS` /
 the `draw` alias selected), so no knowledge of the dep-set string or the bash
 alias is needed. rktio is in-tree (no `build-*-em` dir) and covered by Racket's
 own license, so it's correctly excluded. Within each dep's `src/`, license files
@@ -469,12 +503,12 @@ licenses of packages installed into `share.data` are not yet collected.
 #### Cross-compiler SDK (custom packages without the clone)
 
 The runtime binary package lets you *assemble an app* without the clone. To
-cross-compile **new** `raco` packages for `tpb32l` you also need a
+cross-compile **new** `raco` packages for `twasm32` you also need a
 **cross-compiler SDK** -- shipped as a **separate** artifact (not bundled into
 the runtime package). `racket build/main.rkt cross-sdk [<app-dir>]` builds it
 into `<app-dir>/cross-sdk/` (override `--dest`) plus a sibling `.tar.gz`.
 
-The cross-compiler and the `tpb32l` `.zo` files that it generates are
+The cross-compiler and the `twasm32` `.zo` files that it generates are
 independent of Emscripten: they're pure target bytecode. So *using* the SDK needs
 only a same-version host Racket, with no `emcc`. *Producing* it goes through
 upstream's Emscripten configuration, which does need `emcc`.
@@ -482,15 +516,15 @@ upstream's Emscripten configuration, which does need `emcc`.
 The SDK contains (`build/config.rkt` `cross-sdk-layout`, collected by
 `build/stages.rkt` `package-cross-sdk`):
 - **`cross-compiler/`** -- the retarget files `cross-serve.so` +
-  `compile-xpatch.tpb32l` + `library-xpatch.tpb32l` (~15M). `cross-serve.so` is
+  `compile-xpatch.twasm32` + `library-xpatch.twasm32` (~15M). `cross-serve.so` is
   host-arch but target-generic (the target is a runtime arg); the xpatches carry
-  the `tpb32l` target. All three are **host-arch + Racket-version locked** (Chez
+  the `twasm32` target. All three are **host-arch + Racket-version locked** (Chez
   fasl, version-stamped) and **cannot** be regenerated by a consumer, so they
   pin the SDK to a host OS/arch + Racket version.
 - **`cross-root/`** -- `collects/` + `share/pkgs/` (just the base packages) carrying **both sources and
-  the `tpb32l` `.zo`**, plus `links.rktd`/`etc`/`config` and
-  `lib/system.rktd` (which records `target-machine tpb32l` -- the consume path
-  reads it to know it must cross-compile for `tpb32l`, not the host). The
+  the `twasm32` `.zo`**, plus `links.rktd`/`etc`/`config` and
+  `lib/system.rktd` (which records `target-machine twasm32` -- the consume path
+  reads it to know it must cross-compile for `twasm32`, not the host). The
   sources let the consumer's racket regenerate its host-loadable shadows on
   demand, so the ~143M `build/zo` (host-arch bytecode keyed by *absolute host
   paths*, non-portable) and `build/cs/c/compiled` are deliberately **not**
@@ -508,8 +542,8 @@ stopping before the link. `package-cross-sdk` then collects the pieces and
 --share-data <runtime/share.data> --dest <out> [--racket <p>] [--local <dir>]...
 <catalog-name>...` (`build/consume.rkt`). It **fetches** packages (catalog by
 name, and/or local source dirs via `--local`) and **cross-compiles** them for
-`tpb32l` with the SDK's retarget files -- a same-version host racket, **no emsdk
-and no clone** -- folding their `tpb32l` `.zo` (plus sources and an updated
+`twasm32` with the SDK's retarget files -- a same-version host racket, **no emsdk
+and no clone** -- folding their `twasm32` `.zo` (plus sources and an updated
 `/racket/share/links.rktd`) into a runtime's `share.data`, writing a fresh
 `share.data`/`share.data.js` into `<out>`. This is the path `build`'s package
 layer dogfoods (`ensure-app-payload!`); the IDE's full 63-package closure
@@ -518,7 +552,7 @@ layer dogfoods (`ensure-app-payload!`); the IDE's full 63-package closure
 The fetch + cross-compile invocation (proven host-safe):
 ```
 PLTADDONDIR=<addon> <host-racket> -G <xcfg/etc> -MCR <hostzo>:<xtgt> \
-  --cross-compiler tpb32l <sdk>/cross-compiler \
+  --cross-compiler twasm32 <sdk>/cross-compiler \
   -l- raco pkg install --scope user --no-docs --deps search-auto \
       --skip-installed <names...>            # locals: a separate --copy <dir> each
 ```
@@ -527,28 +561,28 @@ set count as already installed** so only the app's *delta* is fetched + compiled
 ```
 #hash((pkgs-dir   . "<cross-root>/share/pkgs")   ; base pkgs register as installed
       (links-file . "<cross-root>/share/links.rktd")
-      (lib-dir    . "<cross-root>/lib")           ; system.rktd -> target tpb32l
+      (lib-dir    . "<cross-root>/lib")           ; system.rktd -> target twasm32
       (catalogs   . (#f)))                         ; network, for the app's NEW pkgs
 ```
 `collects` stays on the **host racket** (host-form expansion). Setting only the
 config etc-dir is *not* enough -- `find-pkgs-dir` then still resolves to the host's
 `share/pkgs` and the whole base closure reinstalls; `pkgs-dir`/`links-file` are what
-redirect it. `lib-dir`'s `system.rktd` makes the cross target `tpb32l`
+redirect it. `lib-dir`'s `system.rktd` makes the cross target `twasm32`
 (without it the compile silently emits *host* bytecode); the running host racket
 keeps its own machine identity regardless.
 
 `-MCR` expands to `-M -C -R <hostzo>:<xtgt>` -- **cross-multi mode**
 (`compiler/private/cm-minimal.rkt cross-multi-compile?`): two compiled-file roots,
-**host form to `hostzo`, `tpb32l` form to `xtgt`**. Both roots are *explicit* (no
+**host form to `hostzo`, `twasm32` form to `xtgt`**. Both roots are *explicit* (no
 in-place `:` root) and `--scope user` + `PLTADDONDIR` confine the new packages to a
 throwaway addon, so nothing is written to the host trees -- the discipline that
 keeps the consume host-safe (cross-multi pointed at the host's own collects, e.g.
 `raco pkg install -i` or `-X cross-root` with an empty shadow, would **silently
-overwrite host bytecode with `tpb32l` and brick the host racket**).
+overwrite host bytecode with `twasm32` and brick the host racket**).
 
 `cross-install` then **harvests** only the `xtgt` artifacts under the addon package
 tree (never the recompiled host-collects deps `xtgt` also holds), **verifies** each
-requested package actually produced `tpb32l` `.zo`, and calls `build/pack.rkt`'s
+requested package actually produced `twasm32` `.zo`, and calls `build/pack.rkt`'s
 `extend-data-package!` to append the new files after the existing `share.data` blob
 and rewrite the loader manifest -- so the consumer never re-packs the whole tree.
 `raco pkg install`'s host-side launcher step fails benignly (the cross `lib-dir`
@@ -846,12 +880,18 @@ JOBS=1 test/node/run-tests.sh      # one at a time
 The default slice covers `control` (delimited continuations / prompts),
 `contmark`, `generator`, `list`, `hash`, `string`, `bytes`, `for`,
 `number`, `fixnum`, `flonum`, `math`, `chaperone`, `error`, and
-`stxparam`. All 15 suites pass at the pin `c664c55e00` (324,656 tests). (`param.rktl` and
+`stxparam`. All 15 suites pass at upstream
+`ed460648b8` (324,656 tests). (`param.rktl` and
 `port.rktl` are intentionally not in the default slice: the former has
 a cosmetic test that pattern-matches on the source-file name in an
 error trace, which fails because we drive the harness through stdin;
 the latter exercises subprocess/network features that rktio does not
 implement on Emscripten and hangs.)
+
+`test/node/run-wasm-backend.sh` covers what is specific to the machine type and
+not in those suites: run-time compilation, foreign calls and callbacks with various
+C types, reclaiming compiled code, and places, where each has its own WebAssembly
+function table.
 
 ## Continuous integration
 
@@ -872,7 +912,7 @@ the emcc link, ~30–45 min), but a build whose key inputs are unchanged is a
 *clone-free, emsdk-free* cache assemble in seconds (`ensure-base-runtime!`
 returns straight from the cache without touching the clone — see "the two build
 layers"). `actions/cache` persists `.work/{runtime,sdk,app-payload}-cache` keyed
-on the same inputs the build-key is computed from: `upstream.lock`,
+on the same inputs the build-key is computed from: the upstream commit,
 `build/em-build.rkt`, `wasm-deps/`, `runtime-glue/`, `package-patches/`,
 `apps/ide/app.rkt`, and `packages/web-repl/`. Any change to those busts the
 cache → a full cold rebuild; everything else (app/page/example/test edits) hits
@@ -888,12 +928,18 @@ base runtime has no `draw-lib`, so those requires error benignly (the live cairo
 paint is the real end-to-end proof).
 
 **Host toolchain for the cold path.** A cold build needs a host Racket whose
-version matches the pin and a matching host Chez Scheme (see "Host Racket and
+version matches upstream and a matching host Chez Scheme (see "Host Racket and
 host Chez Scheme"). A stock runner has neither. The orchestrator can build the
-Chez Scheme but not the Racket, so CI builds both from `racket/racket` at the pin,
-starting with `make fetch-pb`, and caches the tree on the pin SHA. The host build
+Chez Scheme but not the Racket, so CI builds both from `racket/racket` at the same commit,
+starting with `make fetch-pb`, and caches the tree on the commit SHA. The host build
 is gated on the orchestrator cache *missing*. The **first CI run is cold**: the
 host toolchain build plus the orchestrator's own cross-build.
+
+**No pinned upstream.** The first step gets the latest upstream commit and sets
+`RACKET_WASM_REF`. That commit is part of both cache keys, so the first run after
+any push to `racket/racket` is a cold build. If that turns out to be too often, set
+`sha` in that step less eagerly (e.g., to the latest commit as of some day of the
+week).
 
 **emsdk version.** CI pins the version that was verified locally, because a
 floating `latest` broke the browser surface once: between 5.0.7 and 6.0.2,
@@ -921,57 +967,46 @@ racket < test/node/perf-bench.rktl | grep BENCH
 node .work/runtime/racket.js < test/node/perf-bench.rktl | grep BENCH
 ```
 
-**These figures are from the patched era (v9.2) and have not been measured again.**
-Forms at the REPL still always run in the `pb` interpreter. Upstream's run-time
-translation to WebAssembly (`enable-pbwasm`) exists only in builds without
-threads: `PBWASM` in `ChezScheme/c/externs.h` requires `!defined(PTHREADS)`. This
-project configures with `--enable-pthread`, so the parameter starts as `#f`, and
-setting it doesn't cause any translation. On a 10M-iteration `for/fold`, an
-unthreaded build took 7 ms with translation, versus about 57 ms here.
+Measured on December 24, 2026 on a 10-core Apple Silicon Mac with Node v26.15.1,
+at upstream commit `ed460648b8`. "tpb32l" is this project's previous target at
+upstream `c664c55e00`, where forms at the REPL ran in the pb bytecode interpreter.
+Each figure is wall-clock ms from one run, and the script repeats each kernel 5-20
+times, so differences of 10% or so don't mean anything.
 
-Measured on an Apple M3 Pro, node v22.16.0 (arm64). Native is
-`minimal-racket` v9.2.0.5 [cs], a 64-bit build; WASM is this tree's
-tpb32l target. Each figure is wall-clock ms averaged over two runs,
-with the per-kernel iteration count folded in (the script repeats cheap
-kernels so each does ~100 ms+ of native work):
+| kernel | what it stresses | native | twasm32 | tpb32l | twasm32 / native | tpb32l / twasm32 |
+|--------|------------------|-------:|--------:|-------:|-----------------:|-----------------:|
+| `fib33`        | non-tail integer recursion / call overhead | 145 | 695 | 2,972 | 4.8x | 4.3x |
+| `tak.24.16.8`  | deep recursion                              | 78 | 265 | 1,414 | 3.4x | 5.3x |
+| `ack.3.9`      | recursion + branching                       | 114 | 429 | 2,337 | 3.8x | 5.4x |
+| `sum-loop-50M` | counted loop, integer accumulate            | 219 | 4,746 | 8,355 | 22x | 1.8x |
+| `fsum-20M`     | flonum divide/add in a loop                 | 449 | 2,217 | 5,100 | 4.9x | 2.3x |
+| `sieve-10M`    | vector read/write, memory-bound             | 383 | 389 | 3,293 | 1.0x | 8.5x |
+| `list-sort-1M` | cons allocation + `sort`                    | 281 | 1,012 | 5,222 | 3.6x | 5.2x |
+| `string-1M`    | `number->string` + output-string port       | 328 | 1,331 | 2,453 | 4.1x | 1.8x |
 
-| kernel | what it stresses | native | WASM | WASM / native |
-|--------|------------------|-------:|-----:|--------------:|
-| `fib33`        | non-tail integer recursion / call overhead | 212 ms | 7,620 ms | ~36x |
-| `tak.24.16.8`  | deep recursion                              |  97 ms | 3,168 ms | ~33x |
-| `ack.3.9`      | recursion + branching                       | 173 ms | 6,126 ms | ~35x |
-| `sum-loop-50M` | tight counted loop, integer accumulate      | 268 ms | 19,801 ms | ~74x |
-| `fsum-20M`     | flonum divide/add in a loop                 | 648 ms | 12,772 ms | ~20x |
-| `sieve-10M`    | vector read/write, memory-bound             | 617 ms | 8,681 ms | ~14x |
-| `list-sort-1M` | cons allocation + `sort`                    | 372 ms | 12,669 ms | ~34x |
-| `string-1M`    | `number->string` + output-string port       | 458 ms | 3,973 ms | ~9x |
+- **`sum-loop-50M` is slow because fixnums are 30 bits**, not because loops are slow.
+  The accumulator reaches 1.25e15, so the kernel measures bignum addition, while a
+  64-bit platform uses fixnums throughout. See "Traps to remember".
 
-Takeaways:
+The switch from `tpb32l` also has costs:
 
-- **Roughly an order of magnitude, kernel-dependent.** Call- and
-  allocation-heavy code lands around 30-36x; memory-bound and
-  port/string-bound code does markedly better (9-14x). The benchmark
-  forms are `eval`'d at the REPL, so they run as interpreted Chez `pb`
-  (portable bytecode) -- pb has no JIT, and the boot-image `pbchunk`
-  pass only covers precompiled runtime code, not freshly-eval'd user
-  code. The gap is therefore dominated by interpreter dispatch per
-  bytecode op: kernels that do more work per op (`sieve`, `string`)
-  amortize that better than kernels that are mostly calls (`fib`, `ack`).
+| | tpb32l | twasm32 |
+|---|---:|---:|
+| `racket.wasm` (node, with the `draw` deps) | 93 MB | 170 MB |
+| ... with gzip | 32 MB | 56 MB (browser surface) |
+| the IDE's `share.data` | 88 MB | 166 MB |
+| ... with gzip | 56 MB | 115 MB |
+| `node racket.js -n -e ''` | 0.3 s | 1.0 s |
+| run a program that uses `racket` and `pict` (node) | 1.1 s | 3.2 s |
+| run a small Rhombus program (node) | 1.3 s | 3.7 s |
 
-- **`sum-loop-50M`'s 74x is a 32-bit artifact, not a loop-speed result.**
-  tpb32l fixnums are 32-bit (~30-bit payload), so the accumulator
-  (reaches 1.25e15) spills into bignums almost immediately on WASM, while
-  the 64-bit native build keeps it a fixnum throughout. The kernel is
-  therefore measuring bignum add overhead on WASM vs. fixnum add on
-  native -- a real characteristic of the port (bignums appear far
-  sooner), but not an apples-to-apples loop comparison. Keep the 32-bit
-  fixnum boundary in mind when reading any integer-heavy figure; see also
-  "Traps to remember".
-
-These are interpreted-pb vs. native-compiled numbers. The realistic
-ceiling for the WASM side is whatever AOT-compiling user code (a
-`pbchunk` pass over the eval'd forms) or a Wasm-GC-targeted Chez backend
-would buy -- both out of scope for the current `pb`-interpreted port.
+Compiled code is larger because each code object has both a WebAssembly function
+body and the pb instructions that it was generated from (see "Compiling Directly
+to WebAssembly" in Chez Scheme's `IMPLEMENTATION.md`). Startup is slower because
+the boot files' WebAssembly code is in the boot files, instead of in `racket.wasm`,
+so it's compiled by the engine after loading. The same is true of every `.zo` file
+that a program loads. The engine compiles in several threads, so loading also uses
+more CPU time than these wall-clock times suggest.
 
 ## Preloading additional Racket packages
 
@@ -1033,7 +1068,7 @@ Shrinking the payload below the ~70 MB source ship means **binary-only**
 packages: `.zo`-only, source + docs stripped, `build-deps` pruned. This now
 lives in the **clone-free consume** (`build/consume.rkt`). The consume's
 first pass (`refresh-pkg-catalog!`) re-emits each staged, in-place
-tpb32l-compiled package through `pkg/strip`'s `generate-stripped-directory` into
+twasm32-compiled package through `pkg/strip`'s `generate-stripped-directory` into
 an SDK-keyed **dirs-catalog** of stripped package *directories*
 (`work-dir/pkg-catalog/<sdk-key>/build-catalog/`); the second pass installs the
 app's closure *from* that catalog. `pkg/dirs-catalog` over stripped dirs is used
@@ -1046,7 +1081,7 @@ have very different host-safety profiles:
 
 - **`'built`** (initial/default) -- a near-pure copy: it drops only doc
   `.css`/`.js` + `synced.rktd`, and rewrites the package-level `info.rkt`. It
-  **never reads or loads a `.zo`**, so it is completely host-safe on tpb32l
+  **never reads or loads a `.zo`**, so it is completely host-safe on twasm32
   bytecode. Ships source, so the payload size is unchanged (~70 MB) -- it exists
   to prove the catalog pipeline end-to-end before the strip.
 - **`'binary-lib`** (default) -- the real win: drops every `.rkt`/`.ss` that has a
@@ -1054,28 +1089,28 @@ have very different host-safety profiles:
   `assume-virtual-sources`, and prunes `build-deps` from the rewritten `info.rkt`.
   This mode calls `fixup-zo`, which `(read)`s each module `.zo` with
   `read-accept-compiled` (to strip test/doc submodules), so the strip **must run
-  under the cross xpatch** -- a plain host racket traps decoding tpb32l fasl
-  (`fasl-read: incompatible ... machine-type 'tpb32l`). That is why the strip runs
+  under the cross xpatch** -- a plain host racket traps decoding twasm32 fasl
+  (`fasl-read: incompatible ... machine-type 'twasm32`). That is why the strip runs
   as a **subprocess** (`build/strip-catalog.rkt`) of the host racket with the same
   cross flags as the install (`-G <etc> -MCR <hostzo>:<xtgt> --cross-compiler
-  tpb32l <cc>`): under it, `read` decodes the target `.zo`. `(strip-binary-compile-info #f)` keeps the
+  twasm32 <cc>`): under it, `read` decodes the target `.zo`. `(strip-binary-compile-info #f)` keeps the
   strip from `managed-compile-zo`-ing the rewritten `info.rkt` on the host (which
-  would inject host bytecode); the final cross `raco setup` compiles it for tpb32l.
+  would inject host bytecode); the final cross `raco setup` compiles it for twasm32.
   On the IDE closure this took the payload 67 MB -> ~45 MB and the install set
   63 -> 52 packages (build-only deps pruned).
 
 Both the strip and `create-dirs-catalog` call `get-info/full`, which **loads** a
-package's `compiled/info_rkt.zo` if present -- and a tpb32l (or wrong-version) one
-traps the host orchestrator (`fasl-read: incompatible ... machine-type 'tpb32l`).
+package's `compiled/info_rkt.zo` if present -- and a twasm32 (or wrong-version) one
+traps the host orchestrator (`fasl-read: incompatible ... machine-type 'twasm32`).
 So `harvest!` **skips `info_rkt.zo`/`.dep`**: with them absent, `get-info` falls
 back to the always-present source `info.rkt` everywhere (strip, dirs-catalog, and
 `pkg-link-entry`), host-safe under any orchestrator version. `info.rkt` is
 setup/pkg metadata, never loaded at program runtime, so the payload doesn't need
-its `.zo` (the final cross `raco setup` regenerates it for tpb32l if wanted). This
+its `.zo` (the final cross `raco setup` regenerates it for twasm32 if wanted). This
 is the in-process equivalent of the old path's `build/zo` machine-independent
 mirror.
 
-The catalog is **keyed by the SDK** (build inputs + `wasm-deps`) because its tpb32l `.zo`
+The catalog is **keyed by the SDK** (build inputs + `wasm-deps`) because its twasm32 `.zo`
 depend on them, and it **accumulates**: each app's packages are staged + stripped
 once (`--skip-installed` keeps re-runs incremental) and the final consume selects
 just that app's closure out of it. A `STRIP-MODE` change is detected via a
@@ -1110,7 +1145,7 @@ link. Changing packages then means: re-install + repack (`pack-pkgs`),
 **no relink** (and, since the packer is pure Racket, **no emsdk** either).
 
 `racket.wasm` embeds only the boot files, main collections, and `/racket/etc`,
-which change only with the pin. The package tree isn't part of the link.
+which change only with the upstream commit. The package tree isn't part of the link.
 
 The packer (`build/pack.rkt`) is a **pure-Racket equivalent of
 `file_packager.py`**, so it needs no `emcc`. The artifact is dead simple:
@@ -1354,7 +1389,7 @@ so the fix lives as `package-patches/draw-lib/cairo-font-options-copy.patch`.
 `draw-lib` source after the `--no-setup` fetch (no compile yet) and then runs a
 single `raco setup --pkgs <whole staged closure>` (`setup-pkgs!`, same host-safe
 `-MCR`/`-G` cross discipline), so the built catalog archives **patched**
-`tpb32l` `.zo` and every dependent compiles against the patched source
+`twasm32` `.zo` and every dependent compiles against the patched source
 (`discover-pkg-patches` scans `package-patches/<pkg>/*.patch`). The patch dir is
 folded into the **build key** (`build/cache.rkt` / `config.rkt`
 `package-patches-dir`), so editing it yields a fresh SDK/catalog/payload. (The
@@ -1425,6 +1460,24 @@ the text). **Fix:** in `wasm-deps/deps/glib.sh`'s `wasm_dep_patch`, replace the
 foreach-with-cast bodies with direct loops that call the `GDestroyNotify` at its
 correct 1-arg type. Four files patched: `glib/glist.c`, `glib/gslist.c`,
 `glib/gqueue.c`, `glib/gasyncqueue.c`.
+
+**A seventh: libpng and libjpeg result types, exposed by `twasm32`.** draw-lib
+declared the wrong result type for two libpng functions and seven libjpeg
+functions, such as `png_get_IHDR` as `-> _void` when it returns `png_uint_32`.
+With `tpb32l`, any call that didn't match one of the kernel's fixed prototypes went
+through libffi, whose JavaScript calls the function in a way that ignores extra or
+missing results. A `twasm32` foreign call is a direct `call_indirect`, so it traps,
+and reading any PNG killed the runtime. **Fix:**
+`package-patches/draw-lib/png-jpeg-result-types.patch`; the real fix belongs in
+draw-lib.
+
+All of draw-lib's bindings were compared with the function types in the
+`.work/deps` archives on December 24, 2026: apart from functions that don't exist
+on this platform, those nine and the two cairo functions above were the only
+mismatches out of 240. To repeat that for another package or version, make
+`_cprocedure*` and `get-ffi-obj*` in a copy of `ffi/unsafe` print each name with
+the `ctype->layout` of its argument and result types, load the package's modules,
+and compare to the type and "linking" sections of the archives' object files.
 
 **Systematic detection: `-Wcast-function-type`.** This clang flag warns at
 compile time on any explicit cast of a function pointer to an incompatible type.
@@ -1654,7 +1707,7 @@ A Racket-side wrapper (the `web-repl/dom` collection packages this):
 
 **`get-ffi-obj` on `#f` is not the usual access path.** These functions aren't in
 any library, so the `web-repl` modules and the GUI backend use Chez's
-`foreign-procedure`, which also avoids libffi overhead.
+`foreign-procedure`.
 
 Reach `Sforeign_symbol`-registered names directly via Chez's
 `foreign-procedure`, available from Racket through the

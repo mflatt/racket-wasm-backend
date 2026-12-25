@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # build-deps.sh -- build the recipe-driven WASM library dependencies
-# (libffi always, plus an optional user-selected set) and emit the
+# (a user-selected set, possibly empty) and emit the
 # artifacts the final emcc link consumes:
 #
 #   <out>/wasm_deps.inc            -- foreign-symbol registrations,
@@ -20,10 +20,9 @@
 #   build-deps.sh --root <build-root> --out <artifact-dir> [--deps "<list>"]
 #
 # --deps is a space-separated list of recipe names, plus the group alias
-# `draw` which expands to the full cairo/pango stack. libffi is always
-# built first (Racket's configure needs its headers and library, and the
-# rest of the dep tree links against it). An empty/absent --deps builds
-# libffi only.
+# `draw` which expands to the full cairo/pango stack. Racket itself needs no
+# deps, so an empty/absent --deps builds nothing and just writes empty
+# artifacts. libffi is only for glib.
 #
 # Recipes build into <root>/build-<name>-em/install. The root is outside the
 # Racket clone, so the libraries survive a `sync` to a different commit.
@@ -73,14 +72,15 @@ fi
 # pango. libffi is the leaf everything else can rely on.
 ALL_DEPS=(libffi libpng pixman freetype pcre2 expat glib libjpeg-turbo fontconfig cairo harfbuzz pango)
 # The `draw` group: everything racket/draw's Cairo/Pango FFI stack needs.
-DRAW_GROUP=(libpng pixman freetype pcre2 expat glib libjpeg-turbo fontconfig cairo harfbuzz pango)
+DRAW_GROUP=(libffi libpng pixman freetype pcre2 expat glib libjpeg-turbo fontconfig cairo harfbuzz pango)
 
 # Expand group aliases and validate the requested recipe names. libffi is
-# always requested.
-want=" libffi "
+# included whenever glib is, because gobject uses it.
+want=" "
 for tok in $deps_arg; do
   case "$tok" in
     draw) want="$want${DRAW_GROUP[*]} " ;;
+    glib) want="${want}libffi glib " ;;
     *)
       case " ${ALL_DEPS[*]} " in
         *" $tok "*) want="$want$tok " ;;
@@ -96,7 +96,7 @@ for d in "${ALL_DEPS[@]}"; do
   case "$want" in *" $d "*) DEPS+=("$d") ;; esac
 done
 
-echo "[deps] building: ${DEPS[*]}"
+echo "[deps] building: ${DEPS[*]:-(none)}"
 
 # ---- build loop ----------------------------------------------------
 # shellcheck disable=SC1091
@@ -114,7 +114,7 @@ DEPS_LIBS=()
 symbols_manifest="$out/.wasm-deps-symbols.txt"
 : > "$symbols_manifest"
 
-for dep_file in "${DEPS[@]}"; do
+for dep_file in "${DEPS[@]+"${DEPS[@]}"}"; do
   wasm_dep_reset
   # shellcheck disable=SC1090
   source "$here/deps/$dep_file.sh"
@@ -135,8 +135,8 @@ echo "[gen] wasm_deps.inc"
 # dirs first, then the -l flags reverse-ordered above), one per line.
 linkflags_file="$out/.wasm-deps-linkflags.txt"
 {
-  [ "${#DEPS_LIBDIRS[@]}" -gt 0 ] && printf '%s\n' "${DEPS_LIBDIRS[@]}"
-  [ "${#DEPS_LIBS[@]}" -gt 0 ] && printf '%s\n' "${DEPS_LIBS[@]}"
+  if [ "${#DEPS_LIBDIRS[@]}" -gt 0 ]; then printf '%s\n' "${DEPS_LIBDIRS[@]}"; fi
+  if [ "${#DEPS_LIBS[@]}" -gt 0 ]; then printf '%s\n' "${DEPS_LIBS[@]}"; fi
 } > "$linkflags_file"
 
 echo "[ok]  deps built -> $linkflags_file"

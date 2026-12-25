@@ -4,17 +4,19 @@
 ;;   racket build/main.rkt <subcommand> [args...]
 ;;
 ;; Subcommands:
-;;   sync                      clone/fast-forward upstream to the pinned commit
+;;   sync [<ref>]              move the upstream clone to the latest commit, or to
+;;                             <ref> (a full commit SHA, branch, or tag); a build otherwise
+;;                             uses the commit that the clone is already at
 ;;   app <dir> [opts]          build a custom app from <dir>/app.rkt -> <dir>/dist
 ;;                             (the IDE is just an app: `app apps/ide`)
 ;;   package [<dir>] [opts]    emit a distributable binary package (runtime set +
 ;;                             metadata + .tar.gz) for <dir>'s config (default IDE)
 ;;   cross-sdk [<dir>] [opts]  emit a standalone cross-compiler SDK (retarget files
-;;                             + tpb32l cross-root + .tar.gz); lets a same-version
+;;                             + twasm32 cross-root + .tar.gz); lets a same-version
 ;;                             host racket cross-build new packages, emsdk-free
 ;;   cross-install --sdk <dir> --share-data <path> --dest <dir> [--racket <p>]
 ;;                 [--work <d>] [--catalog <d>] [--local <dir>]... <catalog-name>...
-;;                             fetch + cross-compile package(s) for tpb32l with a
+;;                             fetch + cross-compile package(s) for twasm32 with a
 ;;                             cross-SDK, stage them into a built-package catalog,
 ;;                             then install the app's closure from it and fold into
 ;;                             a runtime's share.data (no clone, no emsdk). Bare
@@ -31,7 +33,7 @@
 ;;   --pkgs "<p1 p2 ...>"   packages to install (default from config.rkt)
 ;;   --wasm-deps "<d ...>"  native dep selection ("draw" alias) (default from config)
 ;;   --scheme <path>        native host Chez that matches --racket (else find/build)
-;;   --racket <path>        host Racket, same version as the pin (else in PATH)
+;;   --racket <path>        host Racket, same version as the clone (else in PATH)
 ;;
 ;; app / build options:
 ;;   --runtime <pkg-dir>    assemble against a prebuilt binary package (no clone/
@@ -77,7 +79,8 @@
 
 ;; --- subcommands --------------------------------------------------------
 
-(define (cmd-sync args) (sync))
+(define (cmd-sync args)
+  (if (null? args) (sync) (sync (car args))))
 
 ;; Build a custom app: `app <dir> [--dest <dir>] [--scheme <p>] [--racket <p>]`.
 ;; <dir>/app.rkt provides `app` (a hash); output lands in <dir>/dist (or --dest).
@@ -111,7 +114,7 @@
 
 ;; Emit a standalone cross-compiler SDK: `cross-sdk [<app-dir>] [--dest <dir>]
 ;; [opts]`. Default app = the IDE; default dest = <app-dir>/cross-sdk. Builds the
-;; cross-compiler + tpb32l cross-root (no --runtime / --force: the SDK is its own
+;; cross-compiler + twasm32 cross-root (no --runtime / --force: the SDK is its own
 ;; from-scratch artifact) and writes the dir + a sibling .tar.gz.
 (define (cmd-cross-sdk args)
   (define-values (dir rest)
@@ -124,7 +127,7 @@
                           #:scheme (hash-ref opts 'scheme #f)
                           #:racket (hash-ref opts 'racket #f)))
 
-;; Fetch + cross-compile new package(s) for tpb32l with a cross-SDK and fold them
+;; Fetch + cross-compile new package(s) for twasm32 with a cross-SDK and fold them
 ;; into a runtime's share.data: `cross-install --sdk <dir> --share-data <path>
 ;; --dest <dir> [--racket <p>] [--work <d>] [--local <dir>]... <catalog-name>...`.
 ;; Bare args are catalog package names; `--local <dir>` adds a local source dir.

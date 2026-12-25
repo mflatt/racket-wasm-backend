@@ -1,4 +1,6 @@
-;; Minimal repro for the `call-with-c-return` signature-mismatch trap on WASM.
+;; Minimal repro for a `call-with-c-return` signature-mismatch trap that existed for
+;; the old tpb32l target. It doesn't happen with twasm32; see also
+;; "wasm-backend-test.rktl".
 ;;
 ;; `#:callback-exns? #t` routes the ffi-call through the exns?-guarded path
 ;; (foreign.ss:1687) -> call-guarding-foreign-escape (foreign.ss:1931) ->

@@ -1,6 +1,6 @@
 #lang racket/base
 ;; A content-complete runtime cache, keyed by everything that determines the
-;; runtime binary + package payload: the pinned upstream SHA, a hash of what this
+;; runtime binary + package payload: the upstream commit, a hash of what this
 ;; repo adds to it (the linked glue, how it's linked, the wasm-deps recipe
 ;; sources, and package patches), the native-dep selection (WASM_DEPS),
 ;; and the package set (PKGS). Two app configs that differ in any of these get
@@ -16,6 +16,7 @@
          racket/string
          file/sha1
          "config.rkt"
+         "upstream.rkt"
          "util.rkt")
 
 (provide build-key build-key-components key-from-components
@@ -64,7 +65,8 @@
 ;; package/dist metadata records them verbatim so a key mismatch can be reported
 ;; component-by-component (build/metadata.rkt). pkgs/wasm-deps are the make-var
 ;; strings ("" = none).
-;;   'upstream-sha 'upstream-url  the pinned upstream.
+;;   'upstream-sha 'upstream-url  the upstream commit.
+;;                 `upstream-sha` defaults to the one that a build would use.
 ;;   'delta-hash   sha1 of what this repo adds: the linked glue and link recipe,
 ;;                 wasm-deps recipes, and package patches.
 ;;   'wasm-deps 'pkgs  the make-var strings.
@@ -75,7 +77,8 @@
 ;;   'target       the surface the link JS targets (only meaningful with link-js).
 (define (build-key-components #:pkgs pkgs #:wasm-deps wasm-deps
                              #:local-pkgs [local-pkgs '()]
-                             #:link-js [link-js '()] #:target [target 'browser])
+                             #:link-js [link-js '()] #:target [target 'browser]
+                             #:upstream-sha [sha (upstream-sha)])
   ;; Host-side glue like shell-worker.js is not included, so that editing it
   ;; doesn't force a relink.
   (define delta
@@ -110,7 +113,7 @@
                                    (if (file-exists? f) (call-with-input-file f sha1) "")))
                   string<?)
                  "|"))))))
-  (hash 'upstream-sha upstream-sha
+  (hash 'upstream-sha sha
         'upstream-url upstream-url
         'delta-hash   delta
         'wasm-deps    wasm-deps
@@ -192,7 +195,7 @@
 
 ;; The pure cross-compiler SDK, keyed by (delta, wasm-deps) -- one SDK serves
 ;; every app on that native-dep profile. `sdk-cached?` checks the pieces the
-;; consume needs: the retarget files, the tpb32l `system.rktd`, and the base
+;; consume needs: the retarget files, the twasm32 `system.rktd`, and the base
 ;; packages (so they register as installed).
 (define sdk-cache-root (build-path work-dir "sdk-cache"))
 (define (sdk-cache-dir-for key) (build-path sdk-cache-root key))
@@ -220,7 +223,7 @@
 (define (consume-work-dir-for key) (build-path consume-work-root key))
 
 ;; The persistent built-package catalog the consume installs from, keyed by the
-;; SDK (delta, wasm-deps) so its `tpb32l` `.zo` always match what is being built.
+;; SDK (delta, wasm-deps) so its `twasm32` `.zo` always match what is being built.
 ;; ACCUMULATING (never wiped): each app's packages are staged + stripped into it
 ;; once and reused; the final consume selects an app's closure out of it. See
 ;; build/consume.rkt `refresh-pkg-catalog!`.

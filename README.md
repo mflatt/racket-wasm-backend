@@ -10,14 +10,13 @@ Racket itself running on the page.
 **▶ Try the live playground/REPL: <https://racket-wasm.netlify.app/>**
 
 This project builds *unmodified* upstream Racket, which supports Emscripten
-directly, at a pinned commit. It adds the parts that make a complete
+directly. It adds the parts that make a complete
 application: native libraries for drawing, a browser console and GUI, packages,
 and a way to bundle everything.
 
 ## What's in this repo
 
-- **A Racket orchestrator** (`build/`) that checks out upstream at the pin
-  (`upstream.lock`), drives its Emscripten build, and packages the result into a
+- **A Racket orchestrator** (`build/`) that checks out upstream, drives its Emscripten build, and packages the result into a
   static bundle that runs in a browser (or under node).
 - **Runtime glue** (`runtime-glue/`): C and JavaScript that connect Racket to a
   page, linked in through hooks that upstream's build provides.
@@ -35,9 +34,10 @@ A few of the less-obvious runtime decisions, for orientation:
 - Racket is linked with **`-sPROXY_TO_PTHREAD`**, running it off the worker's own
   main thread so Emscripten's main-thread-proxied calls can complete (this is
   what fixed a GLib/font deadlock).
-- The Chez "pb" interpreter is built as **tpb32l** (32-bit pointers, to match
-  WASM32), and the boot files' code is compiled to WebAssembly, so boot takes
-  about a second.
+- Racket code is compiled to WebAssembly, both ahead of time and for code that is
+  compiled at run time (such as at the REPL), through Chez Scheme's **twasm32**
+  machine type. That needs a browser or Node version whose WebAssembly engine
+  supports tail calls.
 
 These and the rest of the design history are written up in
 [`build-wasm.md`](build-wasm.md) — see the note on it below.
@@ -60,8 +60,7 @@ the dev server `runtime-glue/serve.rkt` sends them on every response, and the
 Netlify deploy ships a `netlify.toml`/`_headers` with them.
 
 **Size caveat.** The runtime payload is large: `racket-web.wasm` is roughly
-**100 MB** with the drawing libraries (about 34 MB with gzip, or 28 MB with
-Brotli), including the boot files and main collections, and packages are extra.
+**170 MB** with the drawing libraries (about 56 MB with gzip), including the boot files and main collections, and packages are extra.
 That's fine for demos, playgrounds, and teaching, but likely impractical for a
 production web app where download size matters.
 
@@ -79,14 +78,13 @@ production web app where download size matters.
   `<app>/dist/` (gitignored) — e.g. `apps/ide/dist/`.
 - `examples/` — minimal standalone example app (`hello`).
 - `test/node/` — WASM test/bench scripts, run against the built runtime.
-- `upstream.lock` — the pinned upstream commit.
 - `.work/` — the cloned tree + build artifacts (gitignored, disposable).
 
 ## Prerequisites
 
 - **Emscripten**: `emcc` and `emconfigure` in `PATH`, such as from an active emsdk
   (`source <emsdk>/emsdk_env.sh`). Version 7.0.5 is known to work.
-- A host **Racket** of the same version as the pin (`--racket`).
+- A host **Racket** of the same version as the upstream clone (`--racket`).
 - `meson`, `ninja`, `cmake`, and `pkg-config`, for the drawing libraries.
 - A matching host **Chez Scheme** is found in the host Racket's build tree, or
   given with `--scheme`, or else built automatically.
@@ -98,9 +96,11 @@ racket build/main.rkt app apps/ide --racket <host-racket>
 racket build/main.rkt serve apps/ide/dist 8123   # COOP/COEP server -> http://127.0.0.1:8123/
 ```
 
-The first build checks out upstream automatically. To use a pin that isn't in the
-public repository, put the path or URL of one that has it in `upstream.local`, or
-set `RACKET_WASM_UPSTREAM`.
+The first build checks out the latest upstream commit automatically, and later
+builds keep using that commit until you run `racket build/main.rkt sync`. Use
+`sync <ref>` for a specific branch, tag, or full commit SHA. To fetch from a different repository, such as
+a local checkout, put its path or URL in `upstream.local`, or set
+`RACKET_WASM_UPSTREAM`.
 
 ## About `build-wasm.md`
 

@@ -27,7 +27,7 @@
          cross-sdk-app-manifest read-app-manifest)
 
 ;; A list of symbols/strings -> the space-joined make-var string make-wasm wants.
-;; '() / "" means "none" (libffi-only for wasm-libs; no extra packages).
+;; '() / "" means "none".
 (define (->names xs)
   (cond
     [(string? xs) xs]
@@ -46,7 +46,7 @@
 
 ;; Build an app into `dest`.
 ;;   #:pkgs       packages to install (symbols or strings); '() = core only.
-;;   #:wasm-libs  native C dep selection ("draw" alias, or '()); libffi always.
+;;   #:wasm-libs  native C dep selection ("draw" alias, or '()).
 ;;   #:public     the app's page surface dir (html/js/css/assets) -> dist surface.
 ;;   #:local-pkgs app-local package source dirs (paths). Installed into share/pkgs
 ;;                via `raco pkg install --copy`, so app code can live anywhere --
@@ -208,7 +208,7 @@
 
 ;; Load an app manifest and emit a standalone, *package-blank* cross-compiler SDK
 ;; into `dest` (default <app-dir>/cross-sdk): the cross-compiler retarget files +
-;; the base `tpb32l` cross-root. The SDK carries no app
+;; the base `twasm32` cross-root. The SDK carries no app
 ;; packages (a consumer adds them via cross-install), so only the manifest's
 ;; native-dep profile (`wasm-libs`) is read.
 (define (cross-sdk-app-manifest app-dir
